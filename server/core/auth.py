@@ -2,23 +2,47 @@
 
 import hashlib
 import hmac
+import json
 import secrets
 import sqlite3
 import time
+import threading
 from pathlib import Path
+
+from server.config import load_config
+from server.core.database import PostgresConnection
 
 DB_PATH = Path(__file__).resolve().parents[1] / "data" / "auth.sqlite3"
 TOKEN_SECONDS = 3600
+SCHEMA_READY = set()
+SCHEMA_LOCK = threading.Lock()
 
 
 
 
 def connect_db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    connection.execute("CREATE TABLE IF NOT EXISTS slots (secret_hash TEXT PRIMARY KEY, salt TEXT NOT NULL, password_hash TEXT NOT NULL, vault_name TEXT, encryption INTEGER NOT NULL DEFAULT 0)")
-    connection.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, expires INTEGER NOT NULL)")
+    database_url = load_config().get("database_url")
+    if database_url:
+        connection = PostgresConnection(database_url)
+    else:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(DB_PATH, factory=StoreConnection)
+        connection.row_factory = sqlite3.Row
+    connection.schema_key = database_url or str(DB_PATH)
+    with SCHEMA_LOCK:
+        if connection.schema_key in SCHEMA_READY:
+            return connection
+
+        connection.execute("CREATE TABLE IF NOT EXISTS slots (secret_hash TEXT PRIMARY KEY, salt TEXT NOT NULL, password_hash TEXT NOT NULL, vault_name TEXT, encryption INTEGER NOT NULL DEFAULT 0)")
+        if database_url:
+            connection.execute("ALTER TABLE slots ADD COLUMN IF NOT EXISTS crypto TEXT")
+        else:
+            columns = [row["name"] for row in connection.execute("PRAGMA table_info(slots)")]
+            if "crypto" not in columns:
+                connection.execute("ALTER TABLE slots ADD COLUMN crypto TEXT")
+        connection.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, expires BIGINT NOT NULL)")
+        connection.commit()
+        SCHEMA_READY.add(connection.schema_key)
 
     return connection
 
@@ -55,6 +79,12 @@ def login(secret, password):
         if not valid or slot is None:
             return None
 
+        connection.execute("BEGIN IMMEDIATE")
+        connection.lock_slot(secret_hash)
+        current = connection.execute("SELECT salt, password_hash FROM slots WHERE secret_hash = ?", (secret_hash,)).fetchone()
+        if current is None or current["salt"] != salt or current["password_hash"] != expected_hash:
+            return None
+
         token = secrets.token_urlsafe(32)
         expires = int(time.time()) + TOKEN_SECONDS
         connection.execute("DELETE FROM sessions WHERE expires <= ?", (int(time.time()),))
@@ -72,9 +102,24 @@ def get_slot(token):
 
 
 
-def initialize_slot(secret_hash, vault_name, encryption):
-    with connect_db() as connection:
-        connection.execute("UPDATE slots SET vault_name = ?, encryption = ? WHERE secret_hash = ? AND vault_name IS NULL", (vault_name, int(encryption), secret_hash))
+def initialize_slot(secret_hash, vault_name, encryption, crypto=None, settings=None):
+    from fastapi import HTTPException
+
+    from server.core.storage import open_store
+
+    with open_store() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.lock_slot(secret_hash)
+        slot = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (secret_hash,)).fetchone()
+        if slot is None:
+            raise HTTPException(404, "Unable to connect")
+
+        first_setup = slot["vault_name"] is None
+        connection.execute("UPDATE slots SET vault_name = ?, encryption = ?, crypto = ? WHERE secret_hash = ? AND vault_name IS NULL", (vault_name, int(encryption), json.dumps(crypto), secret_hash))
+        if encryption and crypto:
+            connection.execute("UPDATE slots SET crypto = ? WHERE secret_hash = ? AND vault_name = ? AND encryption = 1 AND (crypto IS NULL OR crypto = 'null')", (json.dumps(crypto), secret_hash, vault_name))
+        if first_setup and settings is not None:
+            connection.execute("INSERT INTO vault_settings VALUES (?, ?, ?)", (secret_hash, 1, json.dumps(settings)))
         slot = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (secret_hash,)).fetchone()
 
     return slot
@@ -98,6 +143,7 @@ def change_password(secret_hash, password):
     salt = secrets.token_hex(16)
     password_hash = hash_password(password, salt)
     with connect_db() as connection:
+        connection.lock_slot(secret_hash)
         result = connection.execute("UPDATE slots SET salt = ?, password_hash = ? WHERE secret_hash = ?", (salt, password_hash, secret_hash))
         connection.execute("DELETE FROM sessions WHERE secret_hash = ?", (secret_hash,))
 
@@ -106,7 +152,21 @@ def change_password(secret_hash, password):
 
 def delete_slot(secret_hash):
     with connect_db() as connection:
+        connection.lock_slot(secret_hash)
         connection.execute("DELETE FROM sessions WHERE secret_hash = ?", (secret_hash,))
         result = connection.execute("DELETE FROM slots WHERE secret_hash = ?", (secret_hash,))
 
     return result.rowcount == 1
+
+
+
+class StoreConnection(sqlite3.Connection):
+    def lock_slot(self, slot):
+        pass
+
+
+    def __exit__(self, *args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()

@@ -1,7 +1,10 @@
 # ./server/api/auth.py
 
+import base64
+import json
+
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from server.core.auth import get_slot, initialize_slot, login, logout
 
@@ -28,6 +31,7 @@ def slot_info(slot):
         "initialized": slot["vault_name"] is not None,
         "vault_name": slot["vault_name"],
         "encryption": bool(slot["encryption"]),
+        "crypto": json.loads(slot["crypto"]) if slot["crypto"] else None,
     }
 
 
@@ -38,9 +42,28 @@ class LoginRequest(BaseModel):
 
 
 
+class CryptoData(BaseModel):
+    salt: str = Field(max_length=64)
+    check: str = Field(max_length=1024)
+
+
+    @field_validator("salt", "check")
+    @classmethod
+    def check_bytes(cls, value, info):
+        data = base64.b64decode(value, validate=True)
+        if info.field_name == "salt" and len(data) != 16:
+            raise ValueError("Invalid key salt")
+        if info.field_name == "check" and len(data) < 28:
+            raise ValueError("Invalid key check")
+
+        return value
+
+
 class InitRequest(BaseModel):
     vault_name: str = Field(min_length=1, max_length=255, pattern=r"^[^/\\\x00-\x1f]+$")
     encryption: bool = False
+    crypto: CryptoData | None = None
+    settings: dict | None = None
 
 
 
@@ -66,7 +89,11 @@ def initialize(body: InitRequest, slot=Depends(require_slot)):
     if body.vault_name in (".", "..") or not body.vault_name.strip():
         raise HTTPException(status_code=400, detail="Invalid vault name")
 
-    updated_slot = initialize_slot(slot["secret_hash"], body.vault_name, body.encryption)
+    if body.encryption and not body.crypto:
+        raise HTTPException(400, detail="Key data is missing")
+
+    crypto = body.crypto.model_dump() if body.crypto else None
+    updated_slot = initialize_slot(slot["secret_hash"], body.vault_name, body.encryption, crypto, body.settings)
 
     return slot_info(updated_slot)
 

@@ -1,0 +1,3 @@
+// ./plugin/src/update_key.ts
+
+export const UPDATE_KEY = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUzU9C2piE614KkGZ+mT+Fwkr7vHu60Kg361726n4U0R+/yX/6MteU7JCVYCJ4czNzQlI00CL+I8G4dV7tNOD4A==";

@@ -2,7 +2,7 @@
 
 # Version: 0.1.0
 # Project: SyncIO
-# License: Not specified
+# License: MIT
 # Developer: Egor Urban
 
 import sys

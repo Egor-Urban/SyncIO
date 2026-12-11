@@ -9,7 +9,7 @@ CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 
 
 def load_config():
-    settings = {"host": "127.0.0.1", "port": 8000}
+    settings = {"host": "0.0.0.0", "port": 8000}
     if CONFIG_PATH.is_file():
         settings.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
 

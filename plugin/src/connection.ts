@@ -1,6 +1,6 @@
 // ./plugin/src/connection.ts
 
-import { Plugin, requestUrl } from "obsidian";
+import { Plugin, requestUrl, RequestUrlResponse } from "obsidian";
 
 
 
@@ -13,13 +13,16 @@ export class Connection {
   status = "Enter connection settings";
   private secret_id = "";
   private password_id = "";
+  protocol = "http";
   private token = "";
   private expires_at = 0;
   private generation = 0;
   private active_generation: number | null = null;
+  private active_check: Promise<void> | null = null;
   private stopped = false;
   private retry_at = 0;
   private save_queue = Promise.resolve();
+  on_settings: (() => void) | null = null;
   on_status: ((value: string) => void) | null = null;
 
 
@@ -30,6 +33,7 @@ export class Connection {
 
   async load(): Promise<void> {
     const saved = await this.plugin.loadData();
+    this.protocol = saved?.protocol ?? "http";
     this.server_ip = saved?.server_ip ?? this.server_ip;
     this.server_port = saved?.server_port ?? this.server_port;
     this.secret_id = saved?.secret_id ?? `syncio-${crypto.randomUUID()}-secret`;
@@ -54,8 +58,18 @@ export class Connection {
   }
 
 
+  async save_local(fields: Record<string, unknown>): Promise<void> {
+    this.save_queue = this.save_queue.catch(() => {}).then(async () => {
+      const current = await this.plugin.loadData() ?? {};
+      await this.plugin.saveData({ ...current, ...fields });
+    });
+    await this.save_queue;
+  }
+
+
   async save_connection(): Promise<void> {
     this.generation += 1;
+    this.on_settings?.();
     this.token = "";
     this.expires_at = 0;
     this.retry_at = Date.now() + 1000;
@@ -63,16 +77,108 @@ export class Connection {
     try {
       this.plugin.app.secretStorage.setSecret(this.secret_id, this.secret);
       this.plugin.app.secretStorage.setSecret(this.password_id, this.password);
-      const settings = { server_ip: this.server_ip, server_port: this.server_port, secret_id: this.secret_id, password_id: this.password_id };
-      this.save_queue = this.save_queue.catch(() => {}).then(() => this.plugin.saveData(settings));
-      await this.save_queue;
+      const settings = { protocol: this.protocol, server_ip: this.server_ip, server_port: this.server_port, secret_id: this.secret_id, password_id: this.password_id };
+      await this.save_local(settings);
     } catch {
       this.set_status("Unable to save settings");
     }
   }
 
 
+  base_url(): string {
+    let host = this.server_ip.trim();
+    if (host.includes(":") && !host.startsWith("[")) {
+      host = `[${host}]`;
+    }
+
+    return new URL(`${this.protocol}://${host}:${this.server_port}`).origin;
+  }
+
+
+  async send(options: Parameters<typeof requestUrl>[0]): Promise<RequestUrlResponse> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Server did not answer")), 30000);
+      });
+
+      return await Promise.race([requestUrl(options), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+
+  get_version(): number {
+    return this.generation;
+  }
+
+
+  async request(method: string, path: string, data?: unknown, expected_generation = this.generation): Promise<RequestUrlResponse> {
+    if (expected_generation !== this.generation) {
+      throw new Error("Connection settings changed");
+    }
+
+    if (!this.token || this.expires_at < Date.now() + 60000) {
+      await this.check_connection(true);
+    }
+
+    if (expected_generation !== this.generation) {
+      throw new Error("Connection settings changed");
+    }
+    if (!this.token) {
+      throw new Error("Unable to connect");
+    }
+
+    const generation = this.generation;
+    const options = { url: this.base_url() + path, method, headers: { Authorization: `Bearer ${this.token}` }, contentType: "application/json", body: data === undefined ? undefined : JSON.stringify(data), throw: false };
+    let result = await this.send(options);
+    if (generation !== this.generation) {
+      throw new Error("Connection settings changed");
+    }
+
+    if (result.status === 404) {
+      this.token = "";
+      await this.check_connection(true);
+      if (expected_generation !== this.generation || !this.token) {
+        throw new Error("Connection settings changed or login failed");
+      }
+
+      options.headers.Authorization = `Bearer ${this.token}`;
+      result = await this.send(options);
+    }
+
+    if (expected_generation !== this.generation) {
+      throw new Error("Connection settings changed");
+    }
+
+    return result;
+  }
+
+
+  get_token(): string {
+    return this.token;
+  }
+
+
   async check_connection(force = false): Promise<void> {
+    if (this.active_check && this.active_generation === this.generation) {
+      return this.active_check;
+    }
+
+    const check = this.perform_check(force);
+    this.active_check = check;
+    try {
+      await check;
+    } finally {
+      if (this.active_check === check) {
+        this.active_check = null;
+      }
+    }
+  }
+
+
+  private async perform_check(force = false): Promise<void> {
     const generation = this.generation;
     if (this.stopped || this.active_generation === generation || (!force && Date.now() < this.retry_at)) {
       return;
@@ -101,12 +207,12 @@ export class Connection {
         address = `[${host}]`;
       }
 
-      const base_url = new URL(`http://${address}:${port}`).origin;
+      const base_url = new URL(`${this.protocol}://${address}:${port}`).origin;
       let token = this.token;
       let expires_at = this.expires_at;
       let session = null;
       if (token && expires_at > Date.now() + 60000) {
-        session = await requestUrl({ url: base_url + "/session", method: "GET", headers: { Authorization: `Bearer ${token}` }, throw: false });
+        session = await this.send({ url: base_url + "/session", method: "GET", headers: { Authorization: `Bearer ${token}` }, throw: false });
         if (session.status !== 200) {
           token = "";
         }
@@ -116,7 +222,7 @@ export class Connection {
 
       if (!token) {
         const body = JSON.stringify({ secret, password });
-        const response = await requestUrl({ url: base_url + "/session", method: "POST", contentType: "application/json", body, throw: false });
+        const response = await this.send({ url: base_url + "/session", method: "POST", contentType: "application/json", body, throw: false });
         if (response.status !== 200 || typeof response.json.token !== "string" || !response.json.token || !Number.isFinite(response.json.expires_at)) {
           throw new Error("Unable to connect");
         }
@@ -127,7 +233,7 @@ export class Connection {
           throw new Error("Session has expired");
         }
 
-        session = await requestUrl({ url: base_url + "/session", method: "GET", headers: { Authorization: `Bearer ${token}` }, throw: false });
+        session = await this.send({ url: base_url + "/session", method: "GET", headers: { Authorization: `Bearer ${token}` }, throw: false });
       }
 
       if (session?.status !== 200 || typeof session.json.initialized !== "boolean") {

@@ -1,0 +1,63 @@
+# ./server/migrate.py
+
+# Version: 0.1.0
+# Project: SyncIO
+# License: MIT
+# Developer: Egor Urban
+
+import sqlite3
+import sys
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from server.config import load_config
+from server.core.auth import DB_PATH
+from server.core.storage import open_store
+
+TABLES = {
+    "slots": ["secret_hash", "salt", "password_hash", "vault_name", "encryption", "crypto"],
+    "sessions": ["token_hash", "secret_hash", "expires"],
+    "vault_settings": ["slot", "revision", "data"],
+    "objects": ["cursor", "slot", "path", "revision", "base", "data"],
+    "heads": ["slot", "path", "revision"],
+}
+
+
+
+def main():
+    if not load_config().get("database_url"):
+        raise SystemExit("Set database_url in server/config.json first")
+    if not DB_PATH.is_file():
+        raise SystemExit("SQLite file is missing")
+
+    source = sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
+    source.row_factory = sqlite3.Row
+    source.execute("BEGIN")
+    try:
+        with open_store() as target:
+            target.execute("LOCK TABLE slots, sessions, vault_settings, objects, heads IN ACCESS EXCLUSIVE MODE")
+            for table in TABLES:
+                if target.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
+                    raise SystemExit("PostgreSQL tables must be empty")
+
+            for table, columns in TABLES.items():
+                exists = source.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
+                if not exists:
+                    continue
+
+                column_list = ", ".join(columns)
+                placeholders = ", ".join(["?"] * len(columns))
+                for row in source.execute(f"SELECT * FROM {table}"):
+                    data = dict(row)
+                    values = [data.get(column) for column in columns]
+                    target.execute(f"INSERT INTO {table} ({column_list}) VALUES ({placeholders})", values)
+            target.execute("SELECT setval(pg_get_serial_sequence('objects', 'cursor'), coalesce(max(cursor), 1), max(cursor) IS NOT NULL) FROM objects")
+    finally:
+        source.close()
+    print("Data copied to PostgreSQL. SQLite was kept.")
+
+
+if __name__ == "__main__":
+    main()

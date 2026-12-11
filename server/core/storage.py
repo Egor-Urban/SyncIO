@@ -1,0 +1,180 @@
+# ./server/core/storage.py
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+import threading
+from pathlib import Path
+from contextlib import nullcontext
+
+from fastapi import HTTPException
+
+from server.core.auth import connect_db
+
+DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "vaults"
+SCHEMA_READY = set()
+SCHEMA_LOCK = threading.Lock()
+
+
+
+def open_store():
+    connection = connect_db()
+    with SCHEMA_LOCK:
+        if connection.schema_key in SCHEMA_READY:
+            return connection
+
+        connection.execute("CREATE TABLE IF NOT EXISTS vault_settings (slot TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL)")
+        connection.execute("CREATE TABLE IF NOT EXISTS objects (cursor INTEGER PRIMARY KEY AUTOINCREMENT, slot TEXT NOT NULL, path TEXT NOT NULL, revision TEXT NOT NULL, base TEXT, data TEXT NOT NULL, UNIQUE(slot, revision))")
+        connection.execute("CREATE TABLE IF NOT EXISTS heads (slot TEXT NOT NULL, path TEXT NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(slot, path))")
+        connection.execute("CREATE INDEX IF NOT EXISTS object_cursor ON objects(slot, cursor)")
+        connection.commit()
+        SCHEMA_READY.add(connection.schema_key)
+
+    return connection
+
+
+def get_settings(slot):
+    with open_store() as connection:
+        row = connection.execute("SELECT revision, data FROM vault_settings WHERE slot = ?", (slot,)).fetchone()
+    if row is None:
+        return {"revision": 0, "data": None}
+
+    return {"revision": row["revision"], "data": json.loads(row["data"])}
+
+
+def save_settings(slot, expected, data):
+    with open_store() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.lock_slot(slot)
+        row = connection.execute("SELECT revision FROM vault_settings WHERE slot = ?", (slot,)).fetchone()
+        revision = row[0] if row else 0
+        if revision != expected:
+            raise HTTPException(409, "Settings changed")
+
+        connection.execute("INSERT INTO vault_settings VALUES (?, ?, ?) ON CONFLICT(slot) DO UPDATE SET revision = excluded.revision, data = excluded.data", (slot, revision + 1, json.dumps(data)))
+
+    return {"revision": revision + 1, "data": data}
+
+
+def check_path(path):
+    if len(path) > 2048:
+        raise HTTPException(400, "Invalid path")
+
+    for part in path.split("/"):
+        if part in ("", ".", ".."):
+            raise HTTPException(400, "Invalid path")
+
+        for char in part:
+            if ord(char) < 32 or char in "\\:<>\"|?*":
+                raise HTTPException(400, "Invalid path")
+
+
+def put_object(slot, vault_name, body, transaction=None):
+    path = body["path"]
+    revision = body["revision"]
+    check_path(path)
+    if not re.fullmatch(r"[a-f0-9-]{36}", revision):
+        raise HTTPException(400, "Invalid revision")
+
+    data = json.dumps(body, separators=(",", ":"), sort_keys=True)
+    if len(data) > 32 * 1024 * 1024:
+        raise HTTPException(413, "File is too large")
+
+    with (nullcontext(transaction) if transaction else open_store()) as connection:
+        if transaction is None:
+            connection.execute("BEGIN IMMEDIATE")
+        connection.lock_slot(slot)
+        old = connection.execute("SELECT data FROM objects WHERE slot = ? AND revision = ?", (slot, revision)).fetchone()
+        if old:
+            if old[0] != data:
+                raise HTTPException(409, "Revision already used")
+
+            return {"revision": revision}
+
+        head = connection.execute("SELECT revision FROM heads WHERE slot = ? AND path = ?", (slot, path)).fetchone()
+        current = head[0] if head else None
+        if current != body["base"]:
+            raise HTTPException(409, "File changed")
+
+        if body["mode"] == "patch" and not current:
+            raise HTTPException(400, "Base revision is missing")
+
+        root = DATA_DIR / slot / vault_name
+        target = root / path / (revision + ".crypt")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as handle:
+            temp_path = handle.name
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, target)
+        connection.execute("INSERT INTO objects (slot, path, revision, base, data) VALUES (?, ?, ?, ?, ?)", (slot, path, revision, body["base"], data))
+        connection.execute("INSERT INTO heads VALUES (?, ?, ?) ON CONFLICT(slot, path) DO UPDATE SET revision = excluded.revision", (slot, path, revision))
+
+    return {"revision": revision}
+
+
+def read_object(slot, revision):
+    with open_store() as connection:
+        row = connection.execute("SELECT data FROM objects WHERE slot = ? AND revision = ?", (slot, revision)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Unable to connect")
+
+    return json.loads(row[0])
+
+
+def changes(slot, after):
+    with open_store() as connection:
+        latest = connection.execute("SELECT max(cursor) FROM objects WHERE slot = ?", (slot,)).fetchone()[0] or 0
+        if after < 0 or after > latest:
+            raise HTTPException(409, "Change log was reset")
+
+        rows = connection.execute("SELECT cursor, path, revision FROM objects WHERE slot = ? AND cursor > ? ORDER BY cursor LIMIT 500", (slot, after)).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+
+def put_batch(slot, vault_name, objects):
+    with open_store() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.lock_slot(slot)
+        results = []
+        for body in objects:
+            results.append(put_object(slot, vault_name, body, connection))
+
+    return results
+
+
+
+def chunk_path(slot, chunk_id):
+    if not re.fullmatch(r"[a-f0-9]{64}", chunk_id):
+        raise HTTPException(400, "Invalid chunk")
+
+    return DATA_DIR / slot / ".chunks" / (chunk_id + ".crypt")
+
+
+def put_chunk(slot, chunk_id, data):
+    if hashlib.sha256(data.encode()).hexdigest() != chunk_id:
+        raise HTTPException(400, "Chunk check failed")
+
+    path = chunk_path(slot, chunk_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        temp_path = handle.name
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp_path, path)
+
+    return {"id": chunk_id}
+
+
+def read_chunk(slot, chunk_id):
+    path = chunk_path(slot, chunk_id)
+    if not path.is_file():
+        raise HTTPException(404, "Unable to connect")
+
+    return {"data": path.read_text(encoding="utf-8")}

@@ -2,11 +2,14 @@
 
 # Version: 0.1.0
 # Project: SyncIO
-# License: Not specified
+# License: MIT
 # Developer: Egor Urban
 
+import base64
+import hashlib
 import ipaddress
 import json
+import secrets
 from getpass import getpass
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -36,11 +39,27 @@ def send_request(base_url, method, path, token="", body=None):
             return result
     except HTTPError as error:
         print(f"HTTP {error.code}: {error.read().decode()}")
-    except (URLError, TimeoutError, OSError):
-        print("Невозможно подключиться")
+    except (URLError, TimeoutError, OSError, json.JSONDecodeError):
+        print("Unable to connect")
 
     return None
 
+
+
+
+def make_crypto_data():
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    password = getpass("Encryption key: ")
+    if not password:
+        raise ValueError("Encryption key is empty")
+
+    salt = secrets.token_bytes(16)
+    key = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600000, dklen=64)
+    nonce = secrets.token_bytes(12)
+    encrypted = AESGCM(key[:32]).encrypt(nonce, b"SyncIO key check v1", b"key-check")
+
+    return {"salt": base64.b64encode(salt).decode(), "check": base64.b64encode(nonce + encrypted).decode()}
 
 
 
@@ -61,7 +80,7 @@ def main():
     base_url = f"{scheme}://{host}:{port}"
     token = ""
     while True:
-        print("\n1. Авторизация\n2. Проверить сессию\n3. Инициализировать хранилище\n4. Выход из сессии\n5. Проверить закрытый URL\n0. Завершить")
+        print("\n1. Log in\n2. Check session\n3. Set up vault\n4. Log out\n5. Check closed URL\n6. Read sync settings\n7. Read changes\n0. Exit")
         choice = input("> ").strip()
         if choice == "0":
             break
@@ -69,25 +88,42 @@ def main():
             token = ""
             body = {"secret": getpass("Secret: "), "password": getpass("Password: ")}
             result = send_request(base_url, "POST", "/session", body=body)
-            if result:
+            if isinstance(result, dict) and isinstance(result.get("token"), str) and result["token"]:
                 token = result["token"]
-                print("Подключено")
+                print("Connected")
+            elif result is not None:
+                print("Unable to connect")
         elif choice == "2":
             print(send_request(base_url, "GET", "/session", token))
         elif choice == "3":
             body = {"vault_name": input("Vault name: ").strip(), "encryption": input("E2EE? [y/N]: ").strip().lower() == "y"}
+            if body["encryption"]:
+                try:
+                    body["crypto"] = make_crypto_data()
+                except ImportError:
+                    print("Run this client with server/.venv/bin/python to use encryption")
+                    continue
+                except ValueError as error:
+                    print(error)
+                    continue
             print(send_request(base_url, "POST", "/initialize", token, body))
         elif choice == "4":
             send_request(base_url, "DELETE", "/session", token)
             token = ""
         elif choice == "5":
             print(send_request(base_url, "GET", "/docs"))
+        elif choice == "6":
+            print(send_request(base_url, "GET", "/settings", token))
+        elif choice == "7":
+            print(send_request(base_url, "GET", "/changes", token))
         else:
-            print("Выберите пункт меню")
+            print("Choose a menu number")
 
 
 if __name__ == "__main__":
     try:
         main()
     except (KeyboardInterrupt, EOFError):
-        print("\nЗавершено")
+        print("\nClosed")
+    except ValueError:
+        print("Enter a valid IP and port")

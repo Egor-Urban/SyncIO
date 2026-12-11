@@ -8,6 +8,8 @@
 !.env.*.example
 config.json
 config.local.*
+*.pem
+*.key
 *.local.json
 /plugin/data.json
 /server/data/

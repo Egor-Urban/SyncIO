@@ -1,7 +1,8 @@
 {
   "name": "syncio",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
+  "license": "MIT",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc --noEmit && node esbuild.config.mjs production"
@@ -10,5 +11,8 @@
     "esbuild": "0.25.12",
     "obsidian": "1.16.0",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "diff": "^9.0.0"
   }
 }
