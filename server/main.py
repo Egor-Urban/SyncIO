@@ -2,21 +2,37 @@
 
 # Version: 0.1.0
 # Project: SyncIO
+# License: Not specified
 # Developer: Egor Urban
 
 import uvicorn
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
-from server.api.health import router as health_router
+from server.api.auth import router as auth_router
+from server.config import load_config
 from server.core.logging import lifespan
 
-app = FastAPI(title="SyncIO", version="0.1.0", lifespan=lifespan)
-app.include_router(health_router)
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app.include_router(auth_router)
+
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request, error):
+    return JSONResponse(status_code=404, content={"detail": "Unable to connect"})
+
+
+@app.exception_handler(404)
+async def missing_resource(request, error):
+    return JSONResponse(status_code=404, content={"detail": "Unable to connect"})
 
 
 
 def main():
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    settings = load_config()
+    uvicorn.run(app, host=settings["host"], port=settings["port"], server_header=False, access_log=False)
 
 if __name__ == "__main__":
     main()

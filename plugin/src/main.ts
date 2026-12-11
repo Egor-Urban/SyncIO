@@ -3,7 +3,6 @@
 /*
  * Version: 0.1.0
  * Project: SyncIO
- * License: Not specified
  * Developer: Egor Urban
  */
 
