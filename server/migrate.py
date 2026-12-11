@@ -17,7 +17,7 @@ from server.core.auth import DB_PATH
 from server.core.storage import open_store
 
 TABLES = {
-    "slots": ["secret_hash", "salt", "password_hash", "vault_name", "encryption", "crypto"],
+    "slots": ["secret_hash", "salt", "password_hash", "vault_name", "encryption", "crypto", "epoch"],
     "sessions": ["token_hash", "secret_hash", "expires"],
     "vault_settings": ["slot", "revision", "data"],
     "objects": ["cursor", "slot", "path", "revision", "base", "data"],
@@ -51,6 +51,7 @@ def main():
                 placeholders = ", ".join(["?"] * len(columns))
                 for row in source.execute(f"SELECT * FROM {table}"):
                     data = dict(row)
+                    data.setdefault("epoch", 0)
                     values = [data.get(column) for column in columns]
                     target.execute(f"INSERT INTO {table} ({column_list}) VALUES ({placeholders})", values)
             target.execute("SELECT setval(pg_get_serial_sequence('objects', 'cursor'), coalesce(max(cursor), 1), max(cursor) IS NOT NULL) FROM objects")

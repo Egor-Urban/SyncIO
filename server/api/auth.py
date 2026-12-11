@@ -28,6 +28,7 @@ def require_slot(request: Request):
 
 def slot_info(slot):
     return {
+        "epoch": slot["epoch"],
         "initialized": slot["vault_name"] is not None,
         "vault_name": slot["vault_name"],
         "encryption": bool(slot["encryption"]),
@@ -67,6 +68,13 @@ class InitRequest(BaseModel):
 
 
 
+class EncryptionRequest(BaseModel):
+    settings_revision: int = Field(ge=0)
+    epoch: int = Field(ge=0)
+    crypto: CryptoData
+    settings: dict
+
+
 
 @router.post("/session")
 def open_session(body: LoginRequest):
@@ -103,3 +111,13 @@ def initialize(body: InitRequest, slot=Depends(require_slot)):
 def close_session(request: Request, slot=Depends(require_slot)):
     token = request.headers["authorization"].partition(" ")[2]
     logout(token)
+
+
+
+@router.post("/encryption")
+def turn_on_encryption(body: EncryptionRequest, slot=Depends(require_slot)):
+    from server.core.storage import enable_encryption
+
+    updated = enable_encryption(slot["secret_hash"], body.epoch, body.crypto.model_dump(), body.settings, body.settings_revision)
+
+    return slot_info(updated)

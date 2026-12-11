@@ -3,6 +3,7 @@
 import { MarkdownView, Plugin, TFile } from "obsidian";
 
 import { from_base64, to_base64 } from "./crypto";
+import { PathMap, PathConflictError } from "./path_map";
 import { FileState, SyncPolicy } from "./sync_types";
 
 
@@ -13,12 +14,14 @@ export class FileChangedError extends Error {}
 export class VaultFiles {
   private plugin: Plugin;
   private get_policy: () => SyncPolicy;
+  readonly paths: PathMap;
   reads = new Map<string, { data: string; mtime: number; size: number }>();
 
 
-  constructor(plugin: Plugin, get_policy: () => SyncPolicy) {
+  constructor(plugin: Plugin, get_policy: () => SyncPolicy, paths: PathMap) {
     this.plugin = plugin;
     this.get_policy = get_policy;
+    this.paths = paths;
   }
 
 
@@ -53,11 +56,30 @@ export class VaultFiles {
   }
 
 
+  private async check_write_path(path: string): Promise<void> {
+    const adapter = this.plugin.app.vault.adapter;
+    let prefix = "";
+    for (const part of path.split("/")) {
+      prefix = prefix ? prefix + "/" + part : part;
+      if (!await adapter.exists(prefix)) {
+        return;
+      }
+      if (!await this.paths.exact_exists(prefix)) {
+        throw new PathConflictError("File name case conflict: " + prefix);
+      }
+    }
+  }
+
+
   private async read_bytes(path: string): Promise<Uint8Array<ArrayBuffer>> {
     try {
       const vault = this.plugin.app.vault;
+      if (!await this.paths.exact_exists(path)) {
+        throw new FileChangedError("File changed");
+      }
+
       const file = vault.getAbstractFileByPath(path);
-      if (file instanceof TFile) {
+      if (file instanceof TFile && file.path === path) {
         return new Uint8Array(await vault.readBinary(file));
       }
 
@@ -72,7 +94,15 @@ export class VaultFiles {
 
 
   async read_local(path: string, fresh = false): Promise<{ data: string; mtime: number } | null> {
+    const logical = path;
+    path = this.paths.to_local(logical);
     const adapter = this.plugin.app.vault.adapter;
+    if (!this.paths.owns(logical, path) || !await this.paths.exact_exists(path)) {
+      this.reads.delete(path);
+
+      return null;
+    }
+
     const stat = await adapter.stat(path);
     if (!stat || stat.type !== "file") {
       this.reads.delete(path);
@@ -92,7 +122,7 @@ export class VaultFiles {
           throw new FileChangedError("Note changed");
         }
       }
-      if (view.editor.getValue() !== text) {
+      if (view.editor.getValue() !== text || !this.paths.owns(logical, path) || !await this.paths.exact_exists(path)) {
         throw new FileChangedError("Note changed");
       }
 
@@ -103,12 +133,16 @@ export class VaultFiles {
 
     const cached = this.reads.get(path);
     if (!fresh && cached?.mtime === stat.mtime && cached.size === stat.size) {
+      if (!this.paths.owns(logical, path) || !await this.paths.exact_exists(path)) {
+        throw new FileChangedError("File changed");
+      }
+
       return cached;
     }
 
     const bytes = await this.read_bytes(path);
     const after = await adapter.stat(path);
-    if (!after || after.type !== "file" || after.mtime !== stat.mtime || after.size !== stat.size || typeof stat.size === "number" && stat.size !== bytes.length) {
+    if (!this.paths.owns(logical, path) || !await this.paths.exact_exists(path) || !after || after.type !== "file" || after.mtime !== stat.mtime || after.size !== stat.size || typeof stat.size === "number" && stat.size !== bytes.length) {
       throw new FileChangedError("File changed");
     }
 
@@ -125,14 +159,16 @@ export class VaultFiles {
     const visit = async (directory: string): Promise<void> => {
       const entries = await adapter.list(directory);
       for (const file of entries.files) {
-        if (this.allowed(file)) {
-          result.push(file);
+        const logical = this.paths.to_remote(file);
+        if (this.allowed(logical)) {
+          result.push(logical);
         }
       }
       for (const folder of entries.folders) {
         const config_dir = this.plugin.app.vault.configDir;
-        const config_root = folder === config_dir || folder === config_dir + "/plugins" || folder === config_dir + "/themes";
-        if (config_root || this.allowed(folder + "/file")) {
+        const logical = this.paths.to_remote(folder);
+        const config_root = logical === config_dir || logical === config_dir + "/plugins" || logical === config_dir + "/themes";
+        if (config_root || this.allowed(logical + "/file")) {
           await visit(folder);
         }
       }
@@ -148,15 +184,37 @@ export class VaultFiles {
       throw new Error("Invalid local path");
     }
 
-    const current = await this.read_local(path, true);
+    const logical = path;
+    const current = await this.read_local(logical, true);
     if ((current?.data ?? null) !== before) {
+      return false;
+    }
+
+    if (state.data === null) {
+      path = this.paths.to_local(logical);
+    } else {
+      path = await this.paths.prepare(logical);
+      const target = await this.read_local(logical, true);
+      if ((target?.data ?? null) !== before) {
+        return false;
+      }
+    }
+    if (!this.paths.owns(logical, path)) {
       return false;
     }
 
     this.reads.delete(path);
     const vault = this.plugin.app.vault;
-    const file = vault.getAbstractFileByPath(path);
+    const entry = vault.getAbstractFileByPath(path);
+    const file = entry instanceof TFile && entry.path === path ? entry : null;
     if (state.data === null) {
+      if (current === null) {
+        return true;
+      }
+      if (!await this.paths.exact_exists(path)) {
+        return false;
+      }
+
       if (file instanceof TFile) {
         await vault.trash(file, false);
       } else if (current) {
@@ -166,17 +224,20 @@ export class VaultFiles {
       return true;
     }
 
+    await this.check_write_path(path);
     const parent = path.split("/").slice(0, -1).join("/");
     if (parent) {
       const parts = parent.split("/");
       for (let index = 1; index <= parts.length; index++) {
         const directory = parts.slice(0, index).join("/");
+        await this.check_write_path(directory);
         if (!await vault.adapter.exists(directory)) {
           await vault.adapter.mkdir(directory);
         }
       }
     }
 
+    await this.check_write_path(path);
     const bytes = from_base64(state.data);
     const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
     if (!state.header.binary && view?.file?.path === path) {
@@ -205,7 +266,7 @@ export class VaultFiles {
       const changed = new Error("File changed");
       const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       const update = (value: string) => {
-        if (to_base64(new TextEncoder().encode(value)) !== before) {
+        if (!this.paths.owns(logical, path) || to_base64(new TextEncoder().encode(value)) !== before) {
           throw changed;
         }
 
@@ -224,8 +285,13 @@ export class VaultFiles {
         throw error;
       }
     } else {
-      const latest = await this.read_local(path, true);
+      const latest = await this.read_local(logical, true);
       if ((latest?.data ?? null) !== before) {
+        return false;
+      }
+
+      await this.check_write_path(path);
+      if (!this.paths.owns(logical, path)) {
         return false;
       }
 

@@ -14,14 +14,16 @@ export class FileCodec {
   private cipher: VaultCrypto;
   private version: number;
   private secret: string;
+  private epoch: number;
 
 
-  constructor(connection: Connection, store: LocalStore, cipher: VaultCrypto) {
+  constructor(connection: Connection, store: LocalStore, cipher: VaultCrypto, epoch = 0) {
     this.connection = connection;
     this.store = store;
     this.cipher = cipher;
     this.version = connection.get_version();
     this.secret = connection.secret;
+    this.epoch = epoch;
   }
 
 
@@ -35,7 +37,7 @@ export class FileCodec {
 
       object = response.json;
     }
-    if (!object || object.v !== 1 || object.revision !== revision || typeof object.path !== "string" || typeof object.header !== "string" || typeof object.body !== "string" || !["snapshot", "patch", "delete"].includes(object.mode) || object.base !== null && typeof object.base !== "string") {
+    if (!object || (object.epoch ?? 0) !== this.epoch || object.v !== 1 || object.revision !== revision || typeof object.path !== "string" || typeof object.header !== "string" || typeof object.body !== "string" || !["snapshot", "patch", "delete"].includes(object.mode) || object.base !== null && typeof object.base !== "string") {
       throw new Error("Invalid file revision");
     }
 
@@ -65,7 +67,12 @@ export class FileCodec {
 
 
   context(object: FileObject, field: string): string {
-    return JSON.stringify([this.secret, object.v, object.path, object.revision, object.base, object.mode, field]);
+    const context: unknown[] = [this.secret, object.v, object.path, object.revision, object.base, object.mode, field];
+    if (this.epoch > 0) {
+      context.push(this.epoch);
+    }
+
+    return JSON.stringify(context);
   }
 
 
@@ -179,6 +186,9 @@ export class FileCodec {
     }
 
     const object: FileObject = { v: 1, path: remote_path, revision: crypto.randomUUID(), base: base?.revision ?? null, mode, header: "", body: "" };
+    if (this.epoch > 0) {
+      object.epoch = this.epoch;
+    }
     if (data !== null && body.length > 4 * 1024 * 1024) {
       const bytes = from_base64(data);
       const ids: string[] = [];
@@ -186,7 +196,7 @@ export class FileCodec {
         const part = to_base64(bytes.slice(offset, offset + 1024 * 1024));
         const encrypted = await this.cipher.pack(part, this.context(object, "chunk-" + ids.length));
         const id = await hash_bytes(new TextEncoder().encode(encrypted));
-        const response = await this.connection.request("PUT", "/chunks/" + id, { data: encrypted }, this.version);
+        const response = await this.connection.request("PUT", "/chunks/" + id, { data: encrypted, epoch: this.epoch }, this.version);
         if (response.status !== 200) {
           throw new Error("Unable to upload a chunk");
         }

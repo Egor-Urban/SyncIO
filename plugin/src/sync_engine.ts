@@ -5,10 +5,13 @@ import { Notice, Plugin } from "obsidian";
 import { Connection } from "./connection";
 import { decode_text, from_base64, hash_bytes, to_base64, VaultCrypto } from "./crypto";
 import { FileCodec } from "./file_codec";
+import { PathMap, PathConflictError } from "./path_map";
 import { FileChangedError, VaultFiles } from "./vault_files";
 import { Updater } from "./updater";
 import { LocalStore } from "./local_store";
 import { FileObject, FileState, SlotInfo, SyncPolicy } from "./sync_types";
+import { encryption_key_id, read_encryption_key } from "./secret_store";
+import { ask_key } from "./key_modal";
 import { read_policy } from "./sync_policy";
 import { merge_text } from "./text_patch";
 
@@ -40,11 +43,15 @@ export class SyncEngine {
   private dirty = false;
   private stopped = false;
   private resuming = false;
+  private mode_changed = false;
+  private key_dismissed = false;
+  private cancel_key: (() => void) | null = null;
   private updater: Updater;
   private update_at = 0;
   private verify_at = 0;
   private renames: { old_path: string; new_path: string; mtime?: number }[] = [];
   private files: VaultFiles;
+  private paths: PathMap;
   private codec: FileCodec;
   private edits: Record<string, { data: string | null; mtime: number }> = Object.create(null);
 
@@ -53,7 +60,8 @@ export class SyncEngine {
     this.plugin = plugin;
     this.connection = connection;
     this.updater = new Updater(plugin, connection);
-    this.files = new VaultFiles(plugin, () => this.policy);
+    this.paths = new PathMap(plugin.app.vault.adapter, (aliases) => this.store.set("aliases", aliases));
+    this.files = new VaultFiles(plugin, () => this.policy, this.paths);
     this.codec = new FileCodec(connection, this.store, this.cipher);
   }
 
@@ -74,11 +82,15 @@ export class SyncEngine {
       return;
     }
 
+    this.key_dismissed = false;
     this.resuming = true;
     try {
       await this.prepare();
     } finally {
       this.resuming = false;
+    }
+    if (this.info?.encryption && !this.running && !this.key_dismissed) {
+      void this.resume();
     }
   }
 
@@ -94,7 +106,10 @@ export class SyncEngine {
       this.files.reads.clear();
       this.store.close();
       this.namespace = namespace;
+      this.mode_changed = false;
+      this.key_dismissed = false;
       await this.store.open(namespace);
+      this.paths.load(await this.store.get("aliases") ?? Object.create(null));
       this.baselines = Object.assign(Object.create(null), await this.store.get("baselines") ?? {});
       this.heads = Object.assign(Object.create(null), await this.store.get("heads") ?? {});
       this.cursor = await this.store.get("cursor") ?? 0;
@@ -116,8 +131,19 @@ export class SyncEngine {
     if (info.initialized && info.vault_name !== name) {
       throw new Error("Open the vault named " + info.vault_name);
     }
-    if (trusted && (trusted.initialized !== info.initialized || trusted.vault_name !== info.vault_name || trusted.encryption !== info.encryption || trusted.crypto?.salt !== info.crypto?.salt || trusted.crypto?.check !== info.crypto?.check)) {
-      throw new Error("Server vault settings changed. Sync was stopped.");
+    if (!Number.isInteger(info.epoch ?? 0) || (info.epoch ?? 0) < 0) {
+      throw new Error("Invalid vault mode");
+    }
+    if (trusted && (trusted.initialized !== info.initialized || trusted.vault_name !== info.vault_name || trusted.encryption !== info.encryption || trusted.crypto?.salt !== info.crypto?.salt || trusted.crypto?.check !== info.crypto?.check || (trusted.epoch ?? 0) !== (info.epoch ?? 0))) {
+      const upgrade = trusted.initialized && info.initialized && trusted.vault_name === info.vault_name && !trusted.encryption && info.encryption && info.crypto && (info.epoch ?? 0) === (trusted.epoch ?? 0) + 1;
+      if (!upgrade) {
+        throw new Error("Server vault settings changed. Sync was stopped.");
+      }
+
+      this.mode_changed = true;
+      this.running = false;
+      this.socket?.close();
+      this.set_status("Encryption key is needed");
     }
     if (version !== this.connection.get_version()) {
       throw new Error("Connection settings changed");
@@ -130,11 +156,16 @@ export class SyncEngine {
   }
 
 
-  async start(encryption: boolean, password: string): Promise<void> {
+  async start(encryption: boolean, password: string, automatic = false): Promise<void> {
     if (this.running || this.busy || this.stopped || this.resuming) {
       return;
     }
 
+    if (automatic && this.key_dismissed) {
+      return;
+    }
+
+    this.key_dismissed = false;
     this.busy = true;
     this.running = false;
     this.socket?.close();
@@ -144,14 +175,21 @@ export class SyncEngine {
         return;
       }
 
-      const encryption_key = password || this.plugin.app.secretStorage.getSecret("syncio-" + this.namespace + "-key") || "";
+      let encryption_key = password || read_encryption_key(this.plugin.app, this.namespace);
       const use_encryption = this.info!.initialized ? this.info!.encryption : encryption;
       this.cipher = new VaultCrypto();
       if (!this.info!.initialized || this.info!.encryption && !this.info!.crypto) {
         let crypto_data = null;
         if (use_encryption) {
           if (!encryption_key) {
-            throw new Error("Enter an encryption key");
+            const entered = await this.get_key(true, async () => {});
+            if (entered === null) {
+              this.key_dismissed = true;
+
+              return;
+            }
+
+            encryption_key = entered;
           }
 
           crypto_data = await this.cipher.setup(encryption_key);
@@ -168,14 +206,36 @@ export class SyncEngine {
       }
 
       this.cipher = new VaultCrypto();
-      this.codec = new FileCodec(this.connection, this.store, this.cipher);
+      this.codec = new FileCodec(this.connection, this.store, this.cipher, this.info!.epoch ?? 0);
       if (this.info!.encryption) {
-        if (!encryption_key || !this.info!.crypto) {
-          throw new Error("Enter the encryption key");
+        const data = this.info!.crypto;
+        if (!data) {
+          throw new Error("Encryption key data is missing");
+        }
+        if (encryption_key) {
+          try {
+            await this.cipher.verify(encryption_key, data);
+          } catch {
+            encryption_key = "";
+          }
+        }
+        if (!encryption_key) {
+          this.set_status("Encryption key is needed");
+          const entered = await this.get_key(false, (key) => this.cipher.verify(key, data));
+          if (entered === null) {
+            this.key_dismissed = true;
+            this.set_status("Enter the encryption key to sync");
+
+            return;
+          }
+
+          encryption_key = entered;
         }
 
-        await this.cipher.verify(encryption_key, this.info!.crypto);
-        this.plugin.app.secretStorage.setSecret("syncio-" + this.namespace + "-key", encryption_key);
+        this.plugin.app.secretStorage.setSecret(encryption_key_id(this.namespace), encryption_key);
+      }
+      if (this.mode_changed) {
+        await this.reset_mode(this.info!);
       }
 
       if (this.stopped) {
@@ -194,6 +254,9 @@ export class SyncEngine {
       this.set_status(error instanceof Error ? error.message : "Unable to start sync");
     } finally {
       this.busy = false;
+      if (this.stopped) {
+        this.store.close();
+      }
     }
     if (this.running) {
       await this.tick();
@@ -202,29 +265,29 @@ export class SyncEngine {
 
 
   async resume(): Promise<void> {
-    if (this.busy || this.running || this.stopped || this.resuming) {
+    if (this.busy || this.running || this.stopped || this.resuming || this.key_dismissed) {
       return;
     }
 
     this.resuming = true;
     try {
       await this.prepare();
-      if (await this.store.get("started")) {
-        const key = this.plugin.app.secretStorage.getSecret("syncio-" + this.namespace + "-key") ?? "";
+      if (await this.store.get("started") || this.info!.encryption) {
+        const key = read_encryption_key(this.plugin.app, this.namespace);
         this.resuming = false;
-        await this.start(this.info!.encryption, key);
+        await this.start(this.info!.encryption, key, true);
       } else {
         this.set_status("Ready to start");
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Waiting for connection";
-      const blocked = this.connection_version !== this.connection.get_version() || message.startsWith("Server vault settings changed") || message.startsWith("Open the vault named") || message.startsWith("Server change log was reset") || message === "Connection settings changed";
+      const blocked = this.mode_changed || this.connection_version !== this.connection.get_version() || message.startsWith("Server vault settings changed") || message.startsWith("Open the vault named") || message.startsWith("Server change log was reset") || message === "Connection settings changed";
       if (!blocked && this.namespace && this.info && await this.store.get("started")) {
         try {
           this.cipher = new VaultCrypto();
-          this.codec = new FileCodec(this.connection, this.store, this.cipher);
+          this.codec = new FileCodec(this.connection, this.store, this.cipher, this.info!.epoch ?? 0);
           if (this.info.encryption) {
-            const key = this.plugin.app.secretStorage.getSecret("syncio-" + this.namespace + "-key") ?? "";
+            const key = read_encryption_key(this.plugin.app, this.namespace);
             if (!key || !this.info.crypto) {
               throw new Error("Enter the encryption key");
             }
@@ -247,6 +310,123 @@ export class SyncEngine {
   }
 
 
+  private async get_key(confirm: boolean, check: (key: string) => Promise<void>): Promise<string | null> {
+    if (this.stopped) {
+      return null;
+    }
+
+    try {
+      return await ask_key(this.plugin.app, confirm, check, (close) => { this.cancel_key = close; });
+    } finally {
+      this.cancel_key = null;
+    }
+  }
+
+
+  private async reset_mode(info: SlotInfo): Promise<void> {
+    const baselines = Object.create(null);
+    const heads = Object.create(null);
+    const edits = Object.create(null);
+    await this.store.set_many({ identity: info, baselines, heads, edits, cursor: 0, pending: null, renames: [], started: true });
+    this.baselines = baselines;
+    this.heads = heads;
+    this.edits = edits;
+    this.cursor = 0;
+    this.renames = [];
+    this.settings_revision = 0;
+    this.mode_changed = false;
+    this.files.reads.clear();
+  }
+
+
+  async enable_encryption(password: string): Promise<void> {
+    if (this.busy || this.resuming || this.stopped) {
+      throw new Error("Sync is busy. Try again.");
+    }
+
+    const was_running = this.running;
+    let enabled = false;
+    this.busy = true;
+    this.running = false;
+    this.socket?.close();
+    try {
+      await this.prepare();
+      if (!this.info?.initialized || this.info.encryption) {
+        throw new Error("Check the vault settings first");
+      }
+      const current = await this.request("GET", "/settings");
+      if (current.status !== 200 || !Number.isInteger(current.json.revision)) {
+        throw new Error("Unable to read sync settings");
+      }
+      if (current.json.data) {
+        const plain = await new VaultCrypto().unpack(current.json.data.policy, "sync-policy-v1");
+        this.policy = read_policy(JSON.parse(plain));
+      }
+      const settings_revision = current.json.revision;
+      if ((await this.files.scan()).length > 0) {
+        throw new Error("Remove all synced files from this device first");
+      }
+
+      let key = password;
+      if (!key) {
+        const entered = await this.get_key(true, async () => {});
+        if (entered === null) {
+          return;
+        }
+
+        key = entered;
+      }
+      const cipher = new VaultCrypto();
+      const data = await cipher.setup(key);
+      const settings = { policy: await cipher.pack(JSON.stringify(this.policy), "sync-policy-v1") };
+      this.plugin.app.secretStorage.setSecret(encryption_key_id(this.namespace), key);
+      if ((await this.files.scan()).length > 0) {
+        throw new Error("Remove all synced files from this device first");
+      }
+
+      const epoch = this.info.epoch ?? 0;
+      const response = await this.request("POST", "/encryption", { epoch, crypto: data, settings, settings_revision });
+      if (response.status === 404) {
+        throw new Error("Update the server to enable encryption");
+      }
+      if (response.status !== 200) {
+        throw new Error("Server vault is not empty or its settings changed");
+      }
+
+      const info = response.json as SlotInfo;
+      if (!info.encryption || info.epoch !== epoch + 1 || info.vault_name !== this.info.vault_name || !info.crypto) {
+        throw new Error("Vault settings changed");
+      }
+
+      this.info = info;
+      await cipher.verify(key, this.info!.crypto!);
+      this.cipher = cipher;
+      this.codec = new FileCodec(this.connection, this.store, cipher, this.info!.epoch ?? 0);
+      await this.reset_mode(this.info!);
+      enabled = true;
+      this.running = true;
+      this.set_status("Encryption is on");
+      this.on_info?.();
+    } finally {
+      this.busy = false;
+      if (this.stopped) {
+        this.running = false;
+        this.store.close();
+      } else if (!enabled && !this.mode_changed) {
+        this.running = was_running;
+      }
+      if (this.running) {
+        this.changed();
+      } else if (this.mode_changed && !this.key_dismissed) {
+        void this.resume();
+      }
+    }
+    if (enabled) {
+      await this.tick();
+    }
+  }
+
+
   is_running(): boolean {
     return this.running;
   }
@@ -255,12 +435,14 @@ export class SyncEngine {
   invalidate(): void {
     this.running = false;
     this.socket?.close();
+    this.cancel_key?.();
     this.set_status("Connection settings changed");
   }
 
 
   stop(): void {
     this.stopped = true;
+    this.cancel_key?.();
     this.on_status = null;
     this.on_policy = null;
     this.on_info = null;
@@ -291,10 +473,13 @@ export class SyncEngine {
 
 
   async renamed(old_path: string, new_path: string): Promise<void> {
-    if (!this.running || !this.namespace) {
+    if (!this.namespace) {
       return;
     }
 
+    const renamed = await this.paths.renamed(old_path, new_path);
+    old_path = renamed.old_path;
+    new_path = renamed.new_path;
     const paths = Object.keys(this.baselines);
     if (!paths.includes(old_path)) {
       for (const path of paths) {
@@ -390,7 +575,7 @@ export class SyncEngine {
 
     const revision = this.settings_revision;
     const data = { policy: await this.cipher.pack(JSON.stringify(policy), "sync-policy-v1") };
-    const response = await this.request("PUT", "/settings", { revision, data });
+    const response = await this.request("PUT", "/settings", { revision, data, epoch: this.info?.epoch ?? 0 });
     if (response.status !== 200) {
       throw new Error("Sync settings changed. Try again.");
     }
@@ -624,8 +809,10 @@ export class SyncEngine {
         const state = cached ?? await this.codec.decode(revision);
         remote[state.header.path] = state;
       }
-      await this.sync_renames(remote);
       const paths = new Set([...await this.files.scan(), ...Object.keys(this.baselines), ...Object.keys(remote)]);
+      this.paths.reserve(paths);
+      await this.sync_renames(remote);
+      const conflicts: string[] = [];
       for (const path of paths) {
         if (!this.running || this.stopped) {
           break;
@@ -643,6 +830,10 @@ export class SyncEngine {
             this.dirty = true;
             continue;
           }
+          if (error instanceof PathConflictError) {
+            conflicts.push(error.message);
+            continue;
+          }
           throw error;
         }
       }
@@ -655,7 +846,11 @@ export class SyncEngine {
           new Notice(String(error));
         }
       }
-      this.set_status(this.dirty ? "Finishing local changes..." : "Up to date");
+      if (conflicts.length) {
+        this.set_status(conflicts[0]);
+      } else {
+        this.set_status(this.dirty ? "Finishing local changes..." : "Up to date");
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Sync failed";
       if (message.startsWith("Server vault settings changed") || message.startsWith("Open the vault named") || message.startsWith("Server change log was reset")) {
@@ -668,6 +863,8 @@ export class SyncEngine {
       this.busy = false;
       if (this.stopped) {
         this.store.close();
+      } else if (this.mode_changed && !this.key_dismissed) {
+        void this.resume();
       } else if (this.dirty && this.running) {
         this.changed();
       }

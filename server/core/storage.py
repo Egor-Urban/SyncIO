@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 from pathlib import Path
@@ -44,10 +45,11 @@ def get_settings(slot):
     return {"revision": row["revision"], "data": json.loads(row["data"])}
 
 
-def save_settings(slot, expected, data):
+def save_settings(slot, expected, data, epoch=0):
     with open_store() as connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.lock_slot(slot)
+        check_epoch(connection, slot, epoch)
         row = connection.execute("SELECT revision FROM vault_settings WHERE slot = ?", (slot,)).fetchone()
         revision = row[0] if row else 0
         if revision != expected:
@@ -86,6 +88,7 @@ def put_object(slot, vault_name, body, transaction=None):
         if transaction is None:
             connection.execute("BEGIN IMMEDIATE")
         connection.lock_slot(slot)
+        check_epoch(connection, slot, body.get("epoch", 0))
         old = connection.execute("SELECT data FROM objects WHERE slot = ? AND revision = ?", (slot, revision)).fetchone()
         if old:
             if old[0] != data:
@@ -156,19 +159,22 @@ def chunk_path(slot, chunk_id):
     return DATA_DIR / slot / ".chunks" / (chunk_id + ".crypt")
 
 
-def put_chunk(slot, chunk_id, data):
+def put_chunk(slot, chunk_id, data, epoch=0):
     if hashlib.sha256(data.encode()).hexdigest() != chunk_id:
         raise HTTPException(400, "Chunk check failed")
 
-    path = chunk_path(slot, chunk_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-        temp_path = handle.name
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp_path, path)
-
+    with open_store() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.lock_slot(slot)
+        check_epoch(connection, slot, epoch)
+        path = chunk_path(slot, chunk_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            temp_path = handle.name
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
     return {"id": chunk_id}
 
 
@@ -178,3 +184,50 @@ def read_chunk(slot, chunk_id):
         raise HTTPException(404, "Unable to connect")
 
     return {"data": path.read_text(encoding="utf-8")}
+
+
+
+def check_epoch(connection, slot, epoch):
+    row = connection.execute("SELECT epoch FROM slots WHERE secret_hash = ?", (slot,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Unable to connect")
+    if row["epoch"] != epoch:
+        raise HTTPException(412, "Vault encryption changed")
+
+
+def enable_encryption(slot, expected_epoch, crypto, settings, expected_revision):
+    with open_store() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.lock_slot(slot)
+        row = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (slot,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Unable to connect")
+        if row["encryption"]:
+            if row["epoch"] == expected_epoch + 1 and json.loads(row["crypto"]) == crypto:
+                return row
+
+            raise HTTPException(409, "Encryption is already enabled")
+        if row["vault_name"] is None or row["epoch"] != expected_epoch:
+            raise HTTPException(409, "Vault settings changed")
+
+        previous = connection.execute("SELECT revision FROM vault_settings WHERE slot = ?", (slot,)).fetchone()
+        revision = previous["revision"] if previous else 0
+        if revision != expected_revision:
+            raise HTTPException(409, "Sync settings changed")
+
+        heads = connection.execute("SELECT objects.data FROM heads JOIN objects ON heads.slot = objects.slot AND heads.revision = objects.revision WHERE heads.slot = ?", (slot,)).fetchall()
+        for head in heads:
+            if json.loads(head["data"])["mode"] != "delete":
+                raise HTTPException(409, "Remove all synced files from the server first")
+
+        directory = DATA_DIR / slot
+        if directory.exists():
+            shutil.rmtree(directory)
+        revision += 1
+        connection.execute("DELETE FROM heads WHERE slot = ?", (slot,))
+        connection.execute("DELETE FROM objects WHERE slot = ?", (slot,))
+        connection.execute("INSERT INTO vault_settings VALUES (?, ?, ?) ON CONFLICT(slot) DO UPDATE SET revision = excluded.revision, data = excluded.data", (slot, revision, json.dumps(settings)))
+        connection.execute("UPDATE slots SET encryption = 1, crypto = ?, epoch = epoch + 1 WHERE secret_hash = ?", (json.dumps(crypto), slot))
+        result = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (slot,)).fetchone()
+
+    return result

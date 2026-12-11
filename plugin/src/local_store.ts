@@ -31,13 +31,21 @@ export class LocalStore {
 
 
   async set(key: string, value: unknown): Promise<void> {
+    await this.set_many({ [key]: value });
+  }
+
+
+  async set_many(values: Record<string, unknown>): Promise<void> {
     if (!this.db) {
       throw new Error("Local store is closed");
     }
 
     return new Promise((resolve, reject) => {
       const transaction = this.db!.transaction("state", "readwrite");
-      transaction.objectStore("state").put(value, key);
+      const state = transaction.objectStore("state");
+      for (const [key, value] of Object.entries(values)) {
+        state.put(value, key);
+      }
       transaction.oncomplete = () => resolve();
       transaction.onerror = () => reject(transaction.error);
       transaction.onabort = () => reject(transaction.error);

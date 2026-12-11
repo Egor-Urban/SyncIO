@@ -10,6 +10,7 @@ export interface SyncPolicy {
 
 
 export interface SlotInfo {
+  epoch?: number;
   initialized: boolean;
   vault_name: string | null;
   encryption: boolean;
@@ -28,6 +29,7 @@ export interface FileHeader {
 
 
 export interface FileObject {
+  epoch?: number;
   v: 1;
   path: string;
   revision: string;

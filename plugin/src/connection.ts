@@ -2,6 +2,8 @@
 
 import { Plugin, requestUrl, RequestUrlResponse } from "obsidian";
 
+import { load_secret_ref } from "./secret_store";
+
 
 
 export class Connection {
@@ -36,10 +38,15 @@ export class Connection {
     this.protocol = saved?.protocol ?? "http";
     this.server_ip = saved?.server_ip ?? this.server_ip;
     this.server_port = saved?.server_port ?? this.server_port;
-    this.secret_id = saved?.secret_id ?? `syncio-${crypto.randomUUID()}-secret`;
-    this.password_id = saved?.password_id ?? `syncio-${crypto.randomUUID()}-password`;
-    this.secret = this.plugin.app.secretStorage.getSecret(this.secret_id) ?? "";
-    this.password = this.plugin.app.secretStorage.getSecret(this.password_id) ?? "";
+    const secret = load_secret_ref(this.plugin.app, saved?.secret_id, "secret");
+    const password = load_secret_ref(this.plugin.app, saved?.password_id, "password");
+    this.secret_id = secret.id;
+    this.password_id = password.id;
+    this.secret = secret.value;
+    this.password = password.value;
+    if (saved?.secret_id !== secret.id || saved?.password_id !== password.id) {
+      await this.save_local({ secret_id: secret.id, password_id: password.id });
+    }
 
   }
 

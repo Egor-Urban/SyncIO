@@ -40,6 +40,12 @@ def connect_db():
             columns = [row["name"] for row in connection.execute("PRAGMA table_info(slots)")]
             if "crypto" not in columns:
                 connection.execute("ALTER TABLE slots ADD COLUMN crypto TEXT")
+        if database_url:
+            connection.execute("ALTER TABLE slots ADD COLUMN IF NOT EXISTS epoch INTEGER NOT NULL DEFAULT 0")
+        else:
+            columns = [row["name"] for row in connection.execute("PRAGMA table_info(slots)")]
+            if "epoch" not in columns:
+                connection.execute("ALTER TABLE slots ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0")
         connection.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, expires BIGINT NOT NULL)")
         connection.commit()
         SCHEMA_READY.add(connection.schema_key)

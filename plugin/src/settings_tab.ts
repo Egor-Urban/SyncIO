@@ -88,8 +88,25 @@ export class SyncIOSettingTab extends PluginSettingTab {
     };
     this.engine.on_policy = () => this.display();
     this.engine.on_info = () => this.display();
-    new Setting(this.containerEl).setName("Encryption").setDesc("Set on the first device. The server keeps this choice.").addToggle((toggle) => {
-      toggle.setValue(this.engine.info?.initialized ? this.engine.info.encryption : this.encryption).setDisabled(this.engine.info?.initialized ?? false).onChange((value) => { this.encryption = value; });
+    let encryption_help = "Encrypt files on this device before upload.";
+    if (this.engine.info?.encryption) {
+      encryption_help = "Enter the vault key on each device.";
+    } else if (this.engine.info?.initialized) {
+      encryption_help = "Both sides must have no synced files. Deleted file history will be cleared.";
+    }
+    new Setting(this.containerEl).setName("Encryption").setDesc(encryption_help).addToggle((toggle) => {
+      toggle.setValue(this.engine.info?.initialized ? this.engine.info.encryption : this.encryption).setDisabled(this.engine.info?.encryption ?? false).onChange(async (value) => {
+        if (this.engine.info?.initialized && value) {
+          try {
+            await this.engine.enable_encryption(this.key);
+          } catch (error) {
+            new Notice(String(error));
+          }
+          this.display();
+        } else {
+          this.encryption = value;
+        }
+      });
     });
     new Setting(this.containerEl).setName("Encryption key").addText((input) => {
       input.inputEl.type = "password";
