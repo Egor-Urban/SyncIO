@@ -2,13 +2,17 @@
 
 # Version: 0.1.0
 # Project: SyncIO
-# License: Not specified
 # Developer: Egor Urban
 
+import sys
 import uvicorn
+from pathlib import Path
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from server.api.auth import router as auth_router
 from server.config import load_config

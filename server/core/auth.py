@@ -84,3 +84,29 @@ def initialize_slot(secret_hash, vault_name, encryption):
 def logout(token):
     with connect_db() as connection:
         connection.execute("DELETE FROM sessions WHERE token_hash = ?", (hash_secret(token),))
+
+
+
+def list_slots():
+    with connect_db() as connection:
+        slots = connection.execute("SELECT secret_hash, vault_name FROM slots ORDER BY rowid").fetchall()
+
+    return slots
+
+
+def change_password(secret_hash, password):
+    salt = secrets.token_hex(16)
+    password_hash = hash_password(password, salt)
+    with connect_db() as connection:
+        result = connection.execute("UPDATE slots SET salt = ?, password_hash = ? WHERE secret_hash = ?", (salt, password_hash, secret_hash))
+        connection.execute("DELETE FROM sessions WHERE secret_hash = ?", (secret_hash,))
+
+    return result.rowcount == 1
+
+
+def delete_slot(secret_hash):
+    with connect_db() as connection:
+        connection.execute("DELETE FROM sessions WHERE secret_hash = ?", (secret_hash,))
+        result = connection.execute("DELETE FROM slots WHERE secret_hash = ?", (secret_hash,))
+
+    return result.rowcount == 1
