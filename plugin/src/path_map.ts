@@ -131,7 +131,7 @@ export class PathMap {
   }
 
 
-  async prepare(path: string): Promise<string> {
+  async prepare(path: string, folder = false): Promise<string> {
     if (!is_relative_path(path)) {
       throw new Error("Invalid file path");
     }
@@ -160,7 +160,7 @@ export class PathMap {
             suffix += "-" + count;
           }
           suffix += ")";
-          const alias = alias_name(name, suffix, index === parts.length - 1);
+          const alias = alias_name(name, suffix, !folder && index === parts.length - 1);
           candidate = physical ? physical + "/" + alias : alias;
           const parent = parts.slice(0, index).join("/");
           const expected = parent ? parent + "/" + alias : alias;

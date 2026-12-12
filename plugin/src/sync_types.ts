@@ -1,5 +1,9 @@
 // ./plugin/src/sync_types.ts
 
+export const FOLDER_DATA = "syncio:folder";
+
+
+
 export interface SyncPolicy {
   plugins: string[];
   themes: string[];
@@ -25,6 +29,7 @@ export interface FileHeader {
   binary: boolean;
   depth: number;
   chunks?: boolean;
+  folder?: boolean;
 }
 
 

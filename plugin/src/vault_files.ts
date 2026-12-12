@@ -4,7 +4,7 @@ import { MarkdownView, Plugin, TFile } from "obsidian";
 
 import { from_base64, to_base64 } from "./crypto";
 import { PathMap, PathConflictError } from "./path_map";
-import { FileState, SyncPolicy } from "./sync_types";
+import { FileState, FOLDER_DATA, SyncPolicy } from "./sync_types";
 
 
 
@@ -31,6 +31,9 @@ export class VaultFiles {
     }
 
     const config_dir = this.plugin.app.vault.configDir;
+    if (path === config_dir || path === config_dir + "/plugins" || path === config_dir + "/themes") {
+      return false;
+    }
     if (!path.startsWith(config_dir + "/")) {
       return !path.split("/").some((part) => [".git", ".trash", ".DS_Store"].includes(part));
     }
@@ -104,10 +107,13 @@ export class VaultFiles {
     }
 
     const stat = await adapter.stat(path);
-    if (!stat || stat.type !== "file") {
+    if (!stat) {
       this.reads.delete(path);
 
       return null;
+    }
+    if (stat.type === "folder") {
+      return { data: FOLDER_DATA, mtime: stat.mtime };
     }
 
     const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
@@ -169,6 +175,9 @@ export class VaultFiles {
         const logical = this.paths.to_remote(folder);
         const config_root = logical === config_dir || logical === config_dir + "/plugins" || logical === config_dir + "/themes";
         if (config_root || this.allowed(logical + "/file")) {
+          if (!config_root && this.allowed(logical)) {
+            result.push(logical);
+          }
           await visit(folder);
         }
       }
@@ -193,7 +202,7 @@ export class VaultFiles {
     if (state.data === null) {
       path = this.paths.to_local(logical);
     } else {
-      path = await this.paths.prepare(logical);
+      path = await this.paths.prepare(logical, state.data === FOLDER_DATA);
       const target = await this.read_local(logical, true);
       if ((target?.data ?? null) !== before) {
         return false;
@@ -215,13 +224,28 @@ export class VaultFiles {
         return false;
       }
 
-      if (file instanceof TFile) {
+      if (current.data === FOLDER_DATA) {
+        await this.remove_folder(path);
+      } else if (file instanceof TFile) {
         await vault.trash(file, false);
       } else if (current) {
         await vault.adapter.remove(path);
       }
 
       return true;
+    }
+
+    let replaced = false;
+    if (current?.data === FOLDER_DATA && state.data !== FOLDER_DATA) {
+      await this.remove_folder(path);
+      replaced = true;
+    } else if (current && current.data !== FOLDER_DATA && state.data === FOLDER_DATA) {
+      if (file) {
+        await vault.trash(file, false);
+      } else {
+        await vault.adapter.remove(path);
+      }
+      replaced = true;
     }
 
     await this.check_write_path(path);
@@ -238,6 +262,18 @@ export class VaultFiles {
     }
 
     await this.check_write_path(path);
+    if (state.data === FOLDER_DATA) {
+      if (!await vault.adapter.exists(path)) {
+        if (path.startsWith(vault.configDir + "/")) {
+          await vault.adapter.mkdir(path);
+        } else {
+          await vault.createFolder(path);
+        }
+      }
+
+      return (await this.read_local(logical, true))?.data === FOLDER_DATA;
+    }
+
     const bytes = from_base64(state.data);
     const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
     if (!state.header.binary && view?.file?.path === path) {
@@ -262,7 +298,7 @@ export class VaultFiles {
       if (view.editor.getValue() !== text || saved !== state.data) {
         return false;
       }
-    } else if (!state.header.binary && current !== null) {
+    } else if (!state.header.binary && current !== null && !replaced) {
       const changed = new Error("File changed");
       const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       const update = (value: string) => {
@@ -286,7 +322,7 @@ export class VaultFiles {
       }
     } else {
       const latest = await this.read_local(logical, true);
-      if ((latest?.data ?? null) !== before) {
+      if ((latest?.data ?? null) !== (replaced ? null : before)) {
         return false;
       }
 
@@ -296,9 +332,9 @@ export class VaultFiles {
       }
 
       const options = { mtime: state.header.mtime };
-      if (file instanceof TFile) {
+      if (file instanceof TFile && !replaced) {
         await vault.modifyBinary(file, bytes.buffer, options);
-      } else if (current === null && !path.startsWith(vault.configDir + "/")) {
+      } else if ((current === null || replaced) && !path.startsWith(vault.configDir + "/")) {
         await vault.createBinary(path, bytes.buffer, options);
       } else {
         await vault.adapter.writeBinary(path, bytes.buffer, options);
@@ -308,5 +344,19 @@ export class VaultFiles {
     this.reads.delete(path);
 
     return true;
+  }
+
+
+  private async remove_folder(path: string): Promise<void> {
+    const vault = this.plugin.app.vault;
+    const entries = await vault.adapter.list(path);
+    if (entries.files.length || entries.folders.length) {
+      throw new PathConflictError("Folder is not empty: " + path);
+    }
+    if (!await this.paths.exact_exists(path)) {
+      throw new FileChangedError("Folder changed");
+    }
+
+    await vault.adapter.rmdir(path, false);
   }
 }

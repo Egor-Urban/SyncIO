@@ -3,7 +3,7 @@
 import { Connection } from "./connection";
 import { decode_text, from_base64, hash_bytes, to_base64, VaultCrypto } from "./crypto";
 import { LocalStore } from "./local_store";
-import { FileHeader, FileObject, FileState } from "./sync_types";
+import { FileHeader, FileObject, FileState, FOLDER_DATA } from "./sync_types";
 import { apply_patch, make_patch } from "./text_patch";
 
 
@@ -57,6 +57,9 @@ export class FileCodec {
     }
     if (object.mode !== "delete" && !/^[a-f0-9]{64}$/.test(header.hash) || header.chunks !== undefined && typeof header.chunks !== "boolean") {
       throw new Error("Invalid file metadata");
+    }
+    if (header.folder !== undefined && typeof header.folder !== "boolean" || header.folder && (object.mode === "patch" || header.chunks || !header.binary || header.depth !== 0)) {
+      throw new Error("Invalid folder metadata");
     }
     if (await this.cipher.path(header.path) !== object.path) {
       throw new Error("File path check failed");
@@ -155,7 +158,11 @@ export class FileCodec {
       data = to_base64(new TextEncoder().encode(apply_patch(text, edits)));
       header = await this.read_header(patch);
     }
-    if (data !== null && await hash_bytes(from_base64(data)) !== header.hash) {
+    if (header.folder && data !== null && (data !== FOLDER_DATA || chain.length > 0)) {
+      throw new Error("Invalid folder data");
+    }
+    const bytes = data === null ? null : header.folder ? new TextEncoder().encode(data) : from_base64(data);
+    if (bytes !== null && await hash_bytes(bytes) !== header.hash) {
       throw new Error("File check failed");
     }
     if (data !== null && !header.binary) {
@@ -168,11 +175,16 @@ export class FileCodec {
 
   async make_object(path: string, base: FileState | undefined, data: string | null, mtime: number): Promise<{ object: FileObject; state: FileState; source: string | null }> {
     const remote_path = await this.cipher.path(path);
-    let binary = (data?.length ?? 0) > 2 * 1024 * 1024 || !/\.(md|txt|json|css|js|ts|canvas|svg|csv|yaml|yml)$/i.test(path);
+    const folder = data === FOLDER_DATA || data === null && !!base?.header.folder;
+    let binary = folder || (data?.length ?? 0) > 2 * 1024 * 1024 || !/\.(md|txt|json|css|js|ts|canvas|svg|csv|yaml|yml)$/i.test(path);
     if (!binary && data !== null) {
       binary = decode_text(data) === null;
     }
-    const header: FileHeader = { path, mtime, binary, hash: data === null ? "" : await hash_bytes(from_base64(data)), depth: 0 };
+    const bytes = data === null ? null : folder ? new TextEncoder().encode(data) : from_base64(data);
+    const header: FileHeader = { path, mtime, binary, hash: bytes === null ? "" : await hash_bytes(bytes), depth: 0 };
+    if (folder) {
+      header.folder = true;
+    }
     let mode: FileObject["mode"] = data === null ? "delete" : "snapshot";
     let body = data ?? "";
     if (data !== null && base?.data && !binary && !base.header.binary && base.header.depth < 20) {

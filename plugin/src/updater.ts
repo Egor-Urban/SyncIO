@@ -42,9 +42,7 @@ export class Updater {
       const files = JSON.parse(await adapter.read(journal)) as Record<string, string | null>;
       for (const name of ["main.js", "manifest.json", "styles.css"]) {
         if (typeof files[name] === "string") {
-          const temporary = directory + "/" + name + ".restore";
-          await adapter.write(temporary, files[name]!);
-          await adapter.rename(temporary, directory + "/" + name);
+          await adapter.write(directory + "/" + name, files[name]!);
         } else if (await adapter.exists(directory + "/" + name)) {
           await adapter.remove(directory + "/" + name);
         }
@@ -91,9 +89,7 @@ export class Updater {
     try {
       for (const name of ["main.js", "styles.css", "manifest.json"]) {
         if (typeof files[name] === "string") {
-          const temporary = directory + "/" + name + ".new";
-          await adapter.write(temporary, files[name]);
-          await adapter.rename(temporary, directory + "/" + name);
+          await adapter.write(directory + "/" + name, files[name]);
         } else if (name === "styles.css" && await adapter.exists(directory + "/" + name)) {
           await adapter.remove(directory + "/" + name);
         }

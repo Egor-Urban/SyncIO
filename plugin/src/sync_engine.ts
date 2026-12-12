@@ -481,14 +481,10 @@ export class SyncEngine {
     old_path = renamed.old_path;
     new_path = renamed.new_path;
     const paths = Object.keys(this.baselines);
-    if (!paths.includes(old_path)) {
-      for (const path of paths) {
-        if (path.startsWith(old_path + "/")) {
-          this.renames.push({ old_path: path, new_path: new_path + path.slice(old_path.length), mtime: Date.now() });
-        }
+    for (const path of paths) {
+      if (path === old_path || path.startsWith(old_path + "/")) {
+        this.renames.push({ old_path: path, new_path: new_path + path.slice(old_path.length), mtime: Date.now() });
       }
-    } else {
-      this.renames.push({ old_path, new_path, mtime: Date.now() });
     }
     await this.store.set("renames", this.renames);
     this.changed();
@@ -648,7 +644,7 @@ export class SyncEngine {
         }
         throw error;
       }
-      if (this.files.allowed(rename.old_path) && this.files.allowed(rename.new_path) && before?.revision === this.baselines[rename.old_path]?.revision && before?.data !== null && local && !await this.files.read_local(rename.old_path) && !after?.data) {
+      if (this.files.allowed(rename.old_path) && this.files.allowed(rename.new_path) && before?.revision === this.baselines[rename.old_path]?.revision && before?.data !== null && local && !await this.files.read_local(rename.old_path) && after?.data == null) {
         const mtime = Math.max(rename.mtime ?? local.mtime, local.mtime);
         const deleted = await this.codec.make_object(rename.old_path, before, null, mtime);
         const created = await this.codec.make_object(rename.new_path, after, local.data, mtime);
@@ -813,7 +809,8 @@ export class SyncEngine {
       this.paths.reserve(paths);
       await this.sync_renames(remote);
       const conflicts: string[] = [];
-      for (const path of paths) {
+      const ordered_paths = [...paths].sort((left, right) => right.split("/").length - left.split("/").length);
+      for (const path of ordered_paths) {
         if (!this.running || this.stopped) {
           break;
         }
