@@ -61,6 +61,10 @@ class PostgresConnection:
         self.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (slot,))
 
 
+    def notify_slot(self, slot):
+        self.execute("SELECT pg_notify('syncio_changes', ?)", (slot,))
+
+
     def __enter__(self):
         self.transaction = self.connection.transaction()
         self.transaction.__enter__()

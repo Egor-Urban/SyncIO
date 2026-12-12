@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import shutil
 import sqlite3
 import time
 import threading
@@ -11,12 +12,12 @@ from pathlib import Path
 
 from server.config import load_config
 from server.core.database import PostgresConnection
+from server.core.events import publish
 
 DB_PATH = Path(__file__).resolve().parents[1] / "data" / "auth.sqlite3"
 TOKEN_SECONDS = 3600
 SCHEMA_READY = set()
 SCHEMA_LOCK = threading.Lock()
-
 
 
 
@@ -152,15 +153,29 @@ def change_password(secret_hash, password):
         connection.lock_slot(secret_hash)
         result = connection.execute("UPDATE slots SET salt = ?, password_hash = ? WHERE secret_hash = ?", (salt, password_hash, secret_hash))
         connection.execute("DELETE FROM sessions WHERE secret_hash = ?", (secret_hash,))
+        connection.notify_slot(secret_hash)
+
+    publish(secret_hash)
 
     return result.rowcount == 1
 
 
 def delete_slot(secret_hash):
-    with connect_db() as connection:
+    from server.core import storage
+
+    with storage.open_store() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         connection.lock_slot(secret_hash)
         connection.execute("DELETE FROM sessions WHERE secret_hash = ?", (secret_hash,))
         result = connection.execute("DELETE FROM slots WHERE secret_hash = ?", (secret_hash,))
+        for table, column in [("objects", "slot"), ("heads", "slot"), ("vault_settings", "slot"), ("chunks", "slot"), ("sync_meta", "slot")]:
+            connection.execute(f"DELETE FROM {table} WHERE {column} = ?", (secret_hash,))
+        connection.notify_slot(secret_hash)
+
+    publish(secret_hash)
+    directory = storage.DATA_DIR / secret_hash
+    if directory.exists():
+        shutil.rmtree(directory)
 
     return result.rowcount == 1
 
@@ -168,6 +183,10 @@ def delete_slot(secret_hash):
 
 class StoreConnection(sqlite3.Connection):
     def lock_slot(self, slot):
+        pass
+
+
+    def notify_slot(self, slot):
         pass
 
 

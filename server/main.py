@@ -1,6 +1,6 @@
 # ./server/main.py
 
-# Version: 0.1.0
+# Version: 0.2.0
 # Project: SyncIO
 # License: MIT
 # Developer: Egor Urban
@@ -19,8 +19,10 @@ from server.api.auth import router as auth_router
 from server.api.sync import router as sync_router
 from server.config import load_config
 from server.core.logging import lifespan
+from server.core.request_limits import RequestLimits
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app.add_middleware(RequestLimits)
 app.include_router(auth_router)
 app.include_router(sync_router)
 
@@ -49,6 +51,8 @@ def main():
         "port": settings["port"],
         "server_header": False,
         "access_log": False,
+        "ws_max_size": 4096,
+        "ws_max_queue": 4,
         "ssl_certfile": cert_path,
         "ssl_keyfile": key_path,
     }

@@ -7,6 +7,8 @@
 
 import sqlite3
 import sys
+import json
+import time
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -20,7 +22,9 @@ TABLES = {
     "slots": ["secret_hash", "salt", "password_hash", "vault_name", "encryption", "crypto", "epoch"],
     "sessions": ["token_hash", "secret_hash", "expires"],
     "vault_settings": ["slot", "revision", "data"],
-    "objects": ["cursor", "slot", "path", "revision", "base", "data"],
+    "objects": ["cursor", "slot", "path", "revision", "base", "data", "created", "mode", "refs"],
+    "sync_meta": ["slot", "floor"],
+    "chunks": ["slot", "id", "created"],
     "heads": ["slot", "path", "revision"],
 }
 
@@ -37,7 +41,7 @@ def main():
     source.execute("BEGIN")
     try:
         with open_store() as target:
-            target.execute("LOCK TABLE slots, sessions, vault_settings, objects, heads IN ACCESS EXCLUSIVE MODE")
+            target.execute("LOCK TABLE slots, sessions, vault_settings, objects, heads, chunks, sync_meta IN ACCESS EXCLUSIVE MODE")
             for table in TABLES:
                 if target.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
                     raise SystemExit("PostgreSQL tables must be empty")
@@ -52,6 +56,11 @@ def main():
                 for row in source.execute(f"SELECT * FROM {table}"):
                     data = dict(row)
                     data.setdefault("epoch", 0)
+                    if table == "objects":
+                        body = json.loads(data["data"])
+                        data.setdefault("created", int(time.time()))
+                        data.setdefault("mode", body["mode"])
+                        data.setdefault("refs", json.dumps(body.get("chunks", [])) if body["v"] == 2 else None)
                     values = [data.get(column) for column in columns]
                     target.execute(f"INSERT INTO {table} ({column_list}) VALUES ({placeholders})", values)
             target.execute("SELECT setval(pg_get_serial_sequence('objects', 'cursor'), coalesce(max(cursor), 1), max(cursor) IS NOT NULL) FROM objects")

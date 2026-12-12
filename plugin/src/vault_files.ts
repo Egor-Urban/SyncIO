@@ -223,6 +223,10 @@ export class VaultFiles {
       if (!await this.paths.exact_exists(path)) {
         return false;
       }
+      const latest = await this.read_local(logical, true);
+      if ((latest?.data ?? null) !== before) {
+        return false;
+      }
 
       if (current.data === FOLDER_DATA) {
         await this.remove_folder(path);

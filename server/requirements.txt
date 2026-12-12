@@ -3,5 +3,5 @@
 fastapi>=0.115,<1
 uvicorn>=0.34,<1
 websockets>=14,<17
-cryptography>=44,<50
+cryptography>=50.0.2,<51
 psycopg[binary]>=3.2,<4

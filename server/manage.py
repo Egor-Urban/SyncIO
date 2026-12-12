@@ -16,7 +16,6 @@ from server.core.auth import change_password, create_slot, delete_slot, list_slo
 
 
 
-
 def read_password():
     password = getpass("Slot password: ")
     if not password or len(password) > 1024:

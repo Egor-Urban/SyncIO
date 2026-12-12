@@ -57,7 +57,7 @@ export function apply_patch(base: string, edits: LineEdit[]): string {
 }
 
 
-export function merge_text(base: string, local: string, remote: string, local_wins: boolean): string {
+export function merge_result(base: string, local: string, remote: string, local_wins: boolean): { text: string; conflict: boolean } {
   const local_edits = make_patch(base, local);
   const remote_edits = make_patch(base, remote);
   const groups: { edits: LineEdit[]; start: number; end: number }[] = [];
@@ -75,9 +75,15 @@ export function merge_text(base: string, local: string, remote: string, local_wi
   }
 
   const selected: LineEdit[] = [];
+  let conflict = false;
   for (const group of groups) {
     const has_local = group.edits.some((edit) => local_edits.includes(edit));
     const has_remote = group.edits.some((edit) => remote_edits.includes(edit));
+    if (has_local && has_remote) {
+      const local = group.edits.filter((edit) => local_edits.includes(edit));
+      const remote = group.edits.filter((edit) => remote_edits.includes(edit));
+      conflict ||= JSON.stringify(local) !== JSON.stringify(remote);
+    }
     for (const edit of group.edits) {
       if (!has_local || !has_remote || local_edits.includes(edit) === local_wins) {
         selected.push(edit);
@@ -86,5 +92,10 @@ export function merge_text(base: string, local: string, remote: string, local_wi
   }
   selected.sort((left, right) => left.at - right.at);
 
-  return apply_patch(base, selected);
+  return { text: apply_patch(base, selected), conflict };
+}
+
+
+export function merge_text(base: string, local: string, remote: string, local_wins: boolean): string {
+  return merge_result(base, local, remote, local_wins).text;
 }

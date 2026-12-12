@@ -15,7 +15,13 @@ export function to_base64(bytes: Uint8Array): string {
 
 
 export function from_base64(value: string): Uint8Array<ArrayBuffer> {
-  return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+  const text = atob(value);
+  const bytes = new Uint8Array(text.length);
+  for (let index = 0; index < text.length; index++) {
+    bytes[index] = text.charCodeAt(index);
+  }
+
+  return bytes;
 }
 
 

@@ -16,7 +16,6 @@ from urllib.request import Request, urlopen
 
 
 
-
 def send_request(base_url, method, path, token="", body=None):
     headers = {"Content-Type": "application/json"}
     if token:
@@ -43,7 +42,6 @@ def send_request(base_url, method, path, token="", body=None):
         print("Unable to connect")
 
     return None
-
 
 
 

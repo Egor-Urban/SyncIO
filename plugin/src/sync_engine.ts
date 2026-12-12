@@ -9,14 +9,42 @@ import { PathMap, PathConflictError } from "./path_map";
 import { FileChangedError, VaultFiles } from "./vault_files";
 import { Updater } from "./updater";
 import { LocalStore } from "./local_store";
-import { FileObject, FileState, SlotInfo, SyncPolicy } from "./sync_types";
+import { ChangeQueue } from "./change_queue";
+import { BINARY_DATA, FileObject, FileState, FOLDER_DATA, SlotInfo, SyncPolicy } from "./sync_types";
 import { encryption_key_id, read_encryption_key } from "./secret_store";
 import { ask_key } from "./key_modal";
 import { read_policy } from "./sync_policy";
-import { merge_text } from "./text_patch";
+import { merge_result } from "./text_patch";
 
 const DEFAULT_POLICY: SyncPolicy = { plugins: [], themes: [], configs: false, plugins_enabled: false, themes_enabled: false };
 
+
+
+function compact_state(state: FileState): FileState {
+  if (state.header.binary && state.data !== null && state.data !== FOLDER_DATA) {
+    return { ...state, data: BINARY_DATA + state.header.hash };
+  }
+
+  return state;
+}
+
+
+async function matches_state(data: string | null, state: FileState | undefined): Promise<boolean> {
+  if (state?.data?.startsWith(BINARY_DATA)) {
+    return data !== null && data !== FOLDER_DATA && await hash_bytes(from_base64(data)) === state.header.hash;
+  }
+
+  return data === (state?.data ?? null);
+}
+
+
+async function edit_data(path: string, data: string | null): Promise<string | null> {
+  if (data !== null && data !== FOLDER_DATA && (data.length > 2 * 1024 * 1024 || !/\.(md|txt|canvas|json|css|js|ts|svg|csv|yaml|yml)$/i.test(path))) {
+    return BINARY_DATA + await hash_bytes(from_base64(data));
+  }
+
+  return data;
+}
 
 
 export class SyncEngine {
@@ -29,6 +57,23 @@ export class SyncEngine {
   private plugin: Plugin;
   private connection: Connection;
   private store = new LocalStore();
+  private queue = new ChangeQueue(this.store);
+  private local_paths = new Set<string>();
+  private remote_states: Record<string, FileState> = Object.create(null);
+  private incoming = new Map<string, string>();
+  private scan_at = 0;
+  private remote_dirty = true;
+  private retry_at = 0;
+  private failures = 0;
+  private working = new Set<string>();
+  private urgent = false;
+  private commits = Promise.resolve();
+  private poll_at = 0;
+  private info_at = 0;
+  private resume_at = 0;
+  private cache_at = 0;
+  private accepting_urgent = false;
+  private urgent_done = Promise.resolve();
   private cipher = new VaultCrypto();
   private running = false;
   private busy = false;
@@ -39,6 +84,8 @@ export class SyncEngine {
   private cursor = 0;
   private settings_revision = 0;
   private socket: WebSocket | null = null;
+  private socket_retry_at = 0;
+  private socket_failures = 0;
   private debounce: number | null = null;
   private dirty = false;
   private stopped = false;
@@ -96,21 +143,49 @@ export class SyncEngine {
 
 
   private async prepare(): Promise<void> {
+    if (this.stopped) {
+      throw new Error("Sync was closed");
+    }
     const previous_info = JSON.stringify(this.info);
     const version = this.connection.get_version();
     const name = this.plugin.app.vault.getName();
     const namespace = await hash_bytes(new TextEncoder().encode(this.connection.base_url() + "/" + this.connection.secret + "/" + name));
+    if (this.stopped) {
+      throw new Error("Sync was closed");
+    }
     if (namespace !== this.namespace) {
       this.running = false;
       this.socket?.close();
       this.files.reads.clear();
+      if (this.namespace) {
+        await this.queue.reset();
+      }
       this.store.close();
       this.namespace = namespace;
       this.mode_changed = false;
       this.key_dismissed = false;
       await this.store.open(namespace);
+      await this.queue.load();
+      this.local_paths.clear();
+      this.remote_states = Object.create(null);
+      this.incoming.clear();
+      this.scan_at = 0;
+      this.remote_dirty = true;
       this.paths.load(await this.store.get("aliases") ?? Object.create(null));
       this.baselines = Object.assign(Object.create(null), await this.store.get("baselines") ?? {});
+      for (const [path, state] of Object.entries(this.baselines)) {
+        this.baselines[path] = compact_state(state);
+      }
+      const saved_baselines = await this.store.entries<FileState>("baseline-");
+      this.baselines = Object.assign(this.baselines, saved_baselines);
+      if (await this.store.get("baselines")) {
+        const migrated: Record<string, FileState> = Object.create(null);
+        for (const [path, state] of Object.entries(this.baselines)) {
+          migrated["baseline-" + path] = compact_state(state);
+        }
+        await this.store.set_many(migrated);
+        await this.store.remove(["baselines"]);
+      }
       this.heads = Object.assign(Object.create(null), await this.store.get("heads") ?? {});
       this.cursor = await this.store.get("cursor") ?? 0;
       this.settings_revision = 0;
@@ -150,6 +225,7 @@ export class SyncEngine {
     }
 
     this.info = info;
+    this.info_at = Date.now() + 30000;
     if (JSON.stringify(info) !== previous_info) {
       this.on_info?.();
     }
@@ -206,7 +282,7 @@ export class SyncEngine {
       }
 
       this.cipher = new VaultCrypto();
-      this.codec = new FileCodec(this.connection, this.store, this.cipher, this.info!.epoch ?? 0);
+      this.codec = new FileCodec(this.connection, this.store, this.cipher, this.info!.epoch ?? 0, this.info!.protocol ?? 1);
       if (this.info!.encryption) {
         const data = this.info!.crypto;
         if (!data) {
@@ -285,7 +361,7 @@ export class SyncEngine {
       if (!blocked && this.namespace && this.info && await this.store.get("started")) {
         try {
           this.cipher = new VaultCrypto();
-          this.codec = new FileCodec(this.connection, this.store, this.cipher, this.info!.epoch ?? 0);
+          this.codec = new FileCodec(this.connection, this.store, this.cipher, this.info!.epoch ?? 0, this.info!.protocol ?? 1);
           if (this.info.encryption) {
             const key = read_encryption_key(this.plugin.app, this.namespace);
             if (!key || !this.info.crypto) {
@@ -306,6 +382,10 @@ export class SyncEngine {
       }
     } finally {
       this.resuming = false;
+      if (this.stopped) {
+        await this.queue.flush().catch(() => {});
+        this.store.close();
+      }
     }
   }
 
@@ -327,6 +407,7 @@ export class SyncEngine {
     const baselines = Object.create(null);
     const heads = Object.create(null);
     const edits = Object.create(null);
+    await this.store.remove(Object.keys(this.baselines).map((path) => "baseline-" + path));
     await this.store.set_many({ identity: info, baselines, heads, edits, cursor: 0, pending: null, renames: [], started: true });
     this.baselines = baselines;
     this.heads = heads;
@@ -336,6 +417,9 @@ export class SyncEngine {
     this.settings_revision = 0;
     this.mode_changed = false;
     this.files.reads.clear();
+    this.remote_states = Object.create(null);
+    this.incoming.clear();
+    this.scan_at = 0;
   }
 
 
@@ -401,7 +485,7 @@ export class SyncEngine {
       this.info = info;
       await cipher.verify(key, this.info!.crypto!);
       this.cipher = cipher;
-      this.codec = new FileCodec(this.connection, this.store, cipher, this.info!.epoch ?? 0);
+      this.codec = new FileCodec(this.connection, this.store, cipher, this.info!.epoch ?? 0, this.info!.protocol ?? 1);
       await this.reset_mode(this.info!);
       enabled = true;
       this.running = true;
@@ -452,23 +536,50 @@ export class SyncEngine {
       window.clearTimeout(this.debounce);
     }
     if (!this.busy) {
-      this.store.close();
+      void this.queue.flush().finally(() => this.store.close()).catch(() => {});
     }
   }
 
 
-  changed(path?: string): void {
+  changed(path?: string, recursive = false): void {
     this.dirty = true;
     if (path) {
       this.files.reads.delete(path);
+      const logical = this.paths.to_remote(path);
+      const paths = new Set([logical]);
+      if (recursive) {
+        for (const known of [...this.local_paths, ...Object.keys(this.baselines)]) {
+          if (known.startsWith(logical + "/")) {
+            paths.add(known);
+          }
+        }
+      }
+      const parts = logical.split("/");
+      for (let index = 1; index < parts.length; index++) {
+        paths.add(parts.slice(0, index).join("/"));
+      }
+      this.queue.add([...paths].filter((item) => this.files.allowed(item)));
     } else {
       this.files.reads.clear();
+      this.scan_at = 0;
+      this.remote_dirty = true;
+      const socket = this.socket;
+      this.socket = null;
+      socket?.close();
+      this.socket_retry_at = 0;
+      this.socket_failures = 0;
+    }
+    if (!path) {
+      this.retry_at = 0;
     }
     if (this.debounce !== null) {
       window.clearTimeout(this.debounce);
     }
 
-    this.debounce = window.setTimeout(() => { void this.tick(); }, 500);
+    this.debounce = window.setTimeout(() => this.poll(), 300);
+    if (path && this.busy && !this.urgent && this.accepting_urgent) {
+      this.urgent_done = this.flush_urgent().catch(() => {});
+    }
   }
 
 
@@ -480,20 +591,28 @@ export class SyncEngine {
     const renamed = await this.paths.renamed(old_path, new_path);
     old_path = renamed.old_path;
     new_path = renamed.new_path;
-    const paths = Object.keys(this.baselines);
+    const paths = Object.keys(this.baselines).sort((left, right) => right.split("/").length - left.split("/").length);
     for (const path of paths) {
       if (path === old_path || path.startsWith(old_path + "/")) {
         this.renames.push({ old_path: path, new_path: new_path + path.slice(old_path.length), mtime: Date.now() });
       }
     }
+    const changed = new Set<string>();
+    for (const path of new Set([...paths, ...this.local_paths, ...Object.keys(this.queue.snapshot())])) {
+      if (path === old_path || path.startsWith(old_path + "/")) {
+        changed.add(path);
+        changed.add(new_path + path.slice(old_path.length));
+      }
+    }
+    this.queue.add(changed);
     await this.store.set("renames", this.renames);
-    this.changed();
+    this.changed(old_path);
+    this.changed(new_path);
   }
 
 
 
-  async record_local(): Promise<void> {
-    const paths = new Set([...await this.files.scan(), ...Object.keys(this.baselines)]);
+  async record_local(paths: Iterable<string>): Promise<void> {
     for (const path of paths) {
       if (!this.files.allowed(path)) {
         continue;
@@ -515,10 +634,11 @@ export class SyncEngine {
       }
 
       const data = local?.data ?? null;
-      if (data === (this.baselines[path]?.data ?? null)) {
+      const saved = await edit_data(path, data);
+      if (await matches_state(data, this.baselines[path])) {
         delete this.edits[path];
-      } else if (this.edits[path]?.data !== data) {
-        this.edits[path] = { data, mtime: local?.mtime ?? Date.now() };
+      } else if (this.edits[path]?.data !== saved) {
+        this.edits[path] = { data: saved, mtime: local?.mtime ?? this.queue.time(path) };
       }
     }
     await this.store.set("edits", this.edits);
@@ -546,6 +666,7 @@ export class SyncEngine {
       if (JSON.stringify(this.policy) !== JSON.stringify(policy)) {
         this.policy = policy;
         await this.store.set("policy", policy);
+        this.scan_at = 0;
         this.on_policy?.();
       }
     } else if (revision >= this.settings_revision) {
@@ -583,15 +704,33 @@ export class SyncEngine {
   }
 
 
-  async upload(path: string, base: FileState | undefined, data: string | null, mtime: number, source = data): Promise<FileState> {
-    const item = await this.codec.make_object(path, base, data, mtime);
+  async upload(path: string, base: FileState | undefined, data: string | null, mtime: number, source = data, snapshot = false): Promise<FileState> {
+    const item = await this.codec.make_object(path, base, data, mtime, snapshot);
     item.source = source;
-    await this.store.set("pending", { items: [item] });
-    if (!await this.send_pending()) {
-      throw new Error("Sync settings changed");
-    }
+    await this.commit_items([item]);
 
     return item.state;
+  }
+
+
+  private async commit_items(items: { object: FileObject; state: FileState; source: string | null }[]): Promise<void> {
+    const commit = this.commits.then(async () => {
+      const pending = [];
+      for (const item of items) {
+        const state = compact_state(item.state);
+        let source = item.source;
+        if (item.state.header.binary && source !== null && source !== FOLDER_DATA) {
+          source = BINARY_DATA + await hash_bytes(from_base64(source));
+        }
+        pending.push({ object: item.object, state, source });
+      }
+      await this.store.set("pending", { items: pending });
+      if (!await this.send_pending()) {
+        throw new Error("Sync settings changed");
+      }
+    });
+    this.commits = commit.catch(() => {});
+    await commit;
   }
 
 
@@ -612,17 +751,33 @@ export class SyncEngine {
       await this.store.set("pending", null);
       throw new Error("File changed");
     }
+    if (response.status === 424) {
+      await this.store.set("pending", null);
+      throw new Error("Upload blocks again");
+    }
     if (response.status !== 200) {
       throw new Error("Unable to upload file");
     }
 
     for (const item of pending.items) {
+      const path = item.state.header.path;
+      this.heads[item.object.path] = item.object.revision;
+      this.remote_states[path] = item.state;
       if (item.source === item.state.data) {
-        this.baselines[item.state.header.path] = item.state;
+        this.baselines[path] = compact_state(item.state);
+        this.incoming.delete(path);
+      } else {
+        this.incoming.set(path, item.object.revision);
       }
     }
-    await this.store.set("baselines", this.baselines);
-    await this.store.set("pending", null);
+    const saved: Record<string, unknown> = { pending: null };
+    for (const item of pending.items) {
+      saved["object-" + item.object.revision] = item.object;
+      if (item.source === item.state.data) {
+        saved["baseline-" + item.state.header.path] = compact_state(item.state);
+      }
+    }
+    await this.store.set_many(saved);
 
     return true;
   }
@@ -648,16 +803,13 @@ export class SyncEngine {
         const mtime = Math.max(rename.mtime ?? local.mtime, local.mtime);
         const deleted = await this.codec.make_object(rename.old_path, before, null, mtime);
         const created = await this.codec.make_object(rename.new_path, after, local.data, mtime);
-        await this.store.set("pending", { items: [deleted, created] });
-        if (!await this.send_pending()) {
-          throw new Error("Sync settings changed");
-        }
+        await this.commit_items([deleted, created]);
 
         remote[rename.old_path] = deleted.state;
         remote[rename.new_path] = created.state;
         this.baselines[rename.old_path] = deleted.state;
-        this.baselines[rename.new_path] = created.state;
-        await this.store.set("baselines", this.baselines);
+        this.baselines[rename.new_path] = compact_state(created.state);
+        await this.store.set_many({ ["baseline-" + rename.old_path]: deleted.state, ["baseline-" + rename.new_path]: compact_state(created.state) });
       }
       this.renames.shift();
       await this.store.set("renames", this.renames);
@@ -673,7 +825,7 @@ export class SyncEngine {
     const local = await this.files.read_local(path);
     const base = this.baselines[path];
     const local_data = local?.data ?? null;
-    const local_changed = base ? local_data !== base.data : local_data !== null;
+    const local_changed = base ? !await matches_state(local_data, base) : local_data !== null;
     if (!remote) {
       if (local) {
         await this.upload(path, undefined, local.data, local.mtime);
@@ -682,25 +834,41 @@ export class SyncEngine {
       return;
     }
 
+    if (await matches_state(local_data, remote) && (this.info?.protocol ?? 1) >= 2 && (remote.protocol ?? 1) < 2) {
+      this.baselines[path] = await this.upload(path, remote, local_data, local?.mtime ?? remote.header.mtime, local_data, true);
+
+      return;
+    }
+
+    if (local_data === FOLDER_DATA && remote.data === null) {
+      const children = await this.files.scan();
+      if (children.some((child) => child.startsWith(path + "/"))) {
+        const mtime = Math.max(local!.mtime, remote.header.mtime, Date.now());
+        this.baselines[path] = await this.upload(path, remote, FOLDER_DATA, mtime);
+
+        return;
+      }
+    }
+
+    if (await matches_state(local_data, remote)) {
+      this.baselines[path] = compact_state(remote);
+
+      return;
+    }
     if (!local_changed) {
       if (local_data !== remote.data && !await this.files.apply_local(path, local_data, remote)) {
         return;
       }
 
-      this.baselines[path] = remote;
+      this.baselines[path] = compact_state(remote);
 
       return;
     }
-    if (local_data === remote.data) {
-      this.baselines[path] = remote;
-
-      return;
-    }
-
     let result = local_data;
     const previous_edit = this.edits[path];
-    if (!previous_edit || previous_edit.data !== local_data) {
-      this.edits[path] = { data: local_data, mtime: local?.mtime ?? Date.now() };
+    const saved_edit = await edit_data(path, local_data);
+    if (!previous_edit || previous_edit.data !== saved_edit) {
+      this.edits[path] = { data: saved_edit, mtime: local?.mtime ?? this.queue.time(path) };
       await this.store.set("edits", this.edits);
     }
 
@@ -710,12 +878,18 @@ export class SyncEngine {
       const local_text = local_data !== null && local_data.length <= 2 * 1024 * 1024 ? decode_text(local_data) : null;
       if (base?.data !== null && base?.data !== undefined && local_text !== null && remote.data !== null && !remote.header.binary && !base.header.binary) {
         const decoder = new TextDecoder("utf-8", { fatal: true });
-        const text = merge_text(decoder.decode(from_base64(base.data)), local_text, decoder.decode(from_base64(remote.data)), local_wins);
-        result = to_base64(new TextEncoder().encode(text));
+        const merged = merge_result(decoder.decode(from_base64(base.data)), local_text, decoder.decode(from_base64(remote.data)), local_wins);
+        if (merged.conflict) {
+          await this.preserve_conflict(path, local_wins ? remote.data : local_data, local_wins ? remote : base);
+        }
+        result = to_base64(new TextEncoder().encode(merged.text));
         mtime = Math.max(mtime, remote.header.mtime);
       } else if (!local_wins) {
+        await this.preserve_conflict(path, local_data, base ?? remote);
         result = remote.data;
         mtime = remote.header.mtime;
+      } else {
+        await this.preserve_conflict(path, remote.data, remote);
       }
     }
 
@@ -727,12 +901,12 @@ export class SyncEngine {
       return;
     }
 
-    this.baselines[path] = state;
+    this.baselines[path] = compact_state(state);
   }
 
 
   connect_events(): void {
-    if (this.socket && this.socket.readyState < 2) {
+    if (Date.now() < this.socket_retry_at || this.socket && this.socket.readyState < 2) {
       return;
     }
 
@@ -748,12 +922,307 @@ export class SyncEngine {
           return;
         }
 
+        this.socket_failures = 0;
         socket.send(JSON.stringify({ token, after: this.cursor }));
       };
-      socket.onmessage = () => this.changed();
+      socket.onmessage = () => {
+        this.remote_dirty = true;
+        this.retry_at = 0;
+        this.debounce = window.setTimeout(() => { void this.tick(); }, 0);
+      };
       socket.onerror = () => socket.close();
+      socket.onclose = () => {
+        if (this.socket === socket) {
+          this.socket = null;
+          this.socket_failures++;
+          this.socket_retry_at = Date.now() + Math.min(30000, 1000 * 2 ** Math.min(this.socket_failures - 1, 5));
+          this.remote_dirty = true;
+        }
+      };
     } catch {
       this.socket = null;
+      this.socket_failures++;
+      this.socket_retry_at = Date.now() + Math.min(30000, 1000 * 2 ** Math.min(this.socket_failures - 1, 5));
+    }
+  }
+
+
+  private priority(path: string): number {
+    const active = this.plugin.app.workspace.getActiveFile?.()?.path;
+    const state = this.remote_states[path] ?? this.baselines[path];
+    const text = /\.(md|txt|canvas|json|css|js|ts|svg|csv|yaml|yml)$/i.test(path) && !state?.header.binary;
+    if (text && active && this.paths.to_remote(active) === path) {
+      return 0;
+    }
+
+    if (state?.header.folder) {
+      return state.data === null ? 4 : 2;
+    }
+
+    return text ? 1 : 3;
+  }
+
+
+  private async preserve_conflict(path: string, data: string | null, source: FileState): Promise<void> {
+    if (data === null || data === FOLDER_DATA) {
+      return;
+    }
+
+    const hash = await hash_bytes(from_base64(data));
+    const parts = path.split("/");
+    const name = parts.pop()!;
+    const dot = name.lastIndexOf(".");
+    const extension = dot > 0 && name.length - dot < 30 ? name.slice(dot) : "";
+    const original = extension ? name.slice(0, dot) : name;
+    for (let count = 0; count < 1000; count++) {
+      const suffix = " (conflict-" + hash.slice(0, 10) + (count ? "-" + count : "") + ")";
+      const stem = Array.from(original);
+      while (new TextEncoder().encode(stem.join("") + suffix + extension).length > 255) {
+        stem.pop();
+      }
+      const copy = [...parts, stem.join("") + suffix + extension].join("/");
+      const existing = await this.files.read_local(copy, true);
+      if (existing?.data === data) {
+        this.changed(this.paths.to_local(copy));
+
+        return;
+      }
+      if (existing) {
+        continue;
+      }
+
+      const header = { ...source.header, path: copy, folder: false, chunks: false, hash, depth: 0, mtime: Date.now() };
+      if (await this.files.apply_local(copy, null, { data, header, revision: null })) {
+        this.local_paths.add(copy);
+        this.changed(this.paths.to_local(copy));
+
+        return;
+      }
+    }
+    throw new Error("Unable to save a conflict copy");
+  }
+
+
+  private async restore_snapshot(): Promise<void> {
+    const heads: Record<string, string> = Object.create(null);
+    let after = "";
+    let cursor = 0;
+    const visited = new Set<string>();
+    while (true) {
+      const response = await this.request("GET", "/snapshot?after=" + encodeURIComponent(after));
+      if (response.status !== 200 || !Array.isArray(response.json.entries) || !Number.isSafeInteger(response.json.cursor)) {
+        throw new Error("Unable to read the server snapshot");
+      }
+      if (!after) {
+        cursor = response.json.cursor;
+      }
+      for (const entry of response.json.entries) {
+        if (typeof entry.path !== "string" || typeof entry.revision !== "string") {
+          throw new Error("Invalid server snapshot");
+        }
+        heads[entry.path] = entry.revision;
+      }
+      const next = response.json.next;
+      if (!next) {
+        break;
+      }
+      if (typeof next !== "string" || next === after || visited.has(next)) {
+        throw new Error("Invalid server snapshot");
+      }
+      visited.add(next);
+      after = next;
+    }
+    await this.store.set_many({ heads, cursor });
+    this.heads = heads;
+    this.cursor = cursor;
+    this.remote_states = Object.create(null);
+    this.incoming.clear();
+    this.scan_at = 0;
+  }
+
+
+  private async flush_urgent(): Promise<void> {
+    if (this.urgent || !this.running || this.stopped || !this.accepting_urgent) {
+      return;
+    }
+
+    this.urgent = true;
+    try {
+      const queued = this.queue.snapshot();
+      const paths = new Set(Object.keys(queued));
+      if (this.remote_dirty) {
+        this.remote_dirty = false;
+        const changes: { path: string; revision: string }[] = [];
+        const read = this.commits.then(async () => {
+          let more = true;
+          while (more) {
+            const response = await this.request("GET", "/changes?after=" + this.cursor);
+            if (response.status !== 200 || !Array.isArray(response.json)) {
+              this.remote_dirty = true;
+
+              return;
+            }
+            for (const change of response.json) {
+              if (!Number.isSafeInteger(change.cursor) || change.cursor <= this.cursor || typeof change.path !== "string" || typeof change.revision !== "string") {
+                throw new Error("Invalid change log");
+              }
+              this.heads[change.path] = change.revision;
+              this.cursor = change.cursor;
+              changes.push(change);
+            }
+            more = response.json.length === 500;
+          }
+          if (changes.length) {
+            await this.store.set_many({ heads: this.heads, cursor: this.cursor });
+          }
+        });
+        this.commits = read.catch(() => {});
+        await read;
+        for (const change of changes) {
+          if (this.heads[change.path] !== change.revision) {
+            continue;
+          }
+          const object = await this.codec.fetch_object(change.revision);
+          const header = await this.codec.header(change.revision);
+          if (object.path !== change.path) {
+            throw new Error("Change path check failed");
+          }
+          if (this.baselines[header.path]?.revision === change.revision) {
+            continue;
+          }
+          const data = object.mode === "delete" ? null : header.folder ? FOLDER_DATA : BINARY_DATA + header.hash;
+          this.remote_states[header.path] = { revision: change.revision, data, header, protocol: object.v };
+          this.incoming.set(header.path, change.revision);
+          paths.add(header.path);
+          if (this.working.has(header.path)) {
+            this.remote_dirty = true;
+          }
+        }
+      }
+      for (const path of paths) {
+        if (this.working.has(path) || this.priority(path) > 1 || !this.files.allowed(path)) {
+          continue;
+        }
+        const remote_path = await this.cipher.path(path);
+        if (this.heads[remote_path] && !this.remote_states[path]) {
+          continue;
+        }
+        const stat = await this.plugin.app.vault.adapter.stat(this.paths.to_local(path));
+        if (stat && stat.size > 1024 * 1024) {
+          continue;
+        }
+        this.working.add(path);
+        try {
+          await this.record_local([path]);
+          await this.load_remote(path);
+          await this.sync_path(path, this.remote_states[path]);
+          if (this.baselines[path]) {
+            await this.store.set("baseline-" + path, this.baselines[path]);
+          }
+          const local = await this.files.read_local(path, true);
+          if (await matches_state(local?.data ?? null, this.baselines[path])) {
+            this.queue.acknowledge(path, queued[path]);
+            delete this.edits[path];
+          }
+        } finally {
+          this.working.delete(path);
+        }
+      }
+      await this.queue.flush();
+    } finally {
+      this.urgent = false;
+    }
+  }
+
+
+  poll(): void {
+    if (this.stopped || this.busy || this.resuming || Date.now() < this.retry_at) {
+      return;
+    }
+    if (!this.running) {
+      if (Date.now() >= this.resume_at) {
+        this.resume_at = Date.now() + 10000;
+        void this.resume();
+      }
+
+      return;
+    }
+    if (this.remote_dirty || Object.keys(this.queue.snapshot()).length || Date.now() >= this.scan_at || Date.now() >= this.poll_at || !this.socket && Date.now() >= this.socket_retry_at) {
+      void this.tick();
+    }
+  }
+
+
+  private async load_remote(path: string): Promise<void> {
+    const revision = this.incoming.get(path);
+    if (revision) {
+      this.remote_states[path] = await this.codec.decode(revision);
+      this.incoming.delete(path);
+    }
+  }
+
+
+  private async send_small_batch(paths: string[], queued: Record<string, number>): Promise<void> {
+    const items: { object: FileObject; state: FileState; source: string | null }[] = [];
+    const selected: string[] = [];
+    const send = async () => {
+      if (!items.length) {
+        return;
+      }
+
+      await this.commit_items(items);
+      for (const path of selected) {
+        const local = await this.files.read_local(path, true);
+        if (await matches_state(local?.data ?? null, this.baselines[path])) {
+          this.queue.acknowledge(path, queued[path]);
+          delete this.edits[path];
+        }
+        this.working.delete(path);
+      }
+      items.length = 0;
+      selected.length = 0;
+    };
+    try {
+      for (const path of paths) {
+        if (this.priority(path) > 1 || this.working.has(path) || !this.files.allowed(path) || this.incoming.has(path) || this.renames.some((rename) => rename.old_path === path || rename.new_path === path)) {
+          continue;
+        }
+        const remote = this.remote_states[path];
+        const base = this.baselines[path];
+        if (remote && remote.revision !== base?.revision) {
+          continue;
+        }
+        const stat = await this.plugin.app.vault.adapter.stat(this.paths.to_local(path));
+        if (!stat || stat.type !== "file" || stat.size > 256 * 1024) {
+          continue;
+        }
+        this.working.add(path);
+        try {
+          const local = await this.files.read_local(path, true);
+          if (local && !await matches_state(local.data, base)) {
+            const item = await this.codec.make_object(path, remote, local.data, local.mtime);
+            items.push(item);
+            selected.push(path);
+          } else {
+            this.working.delete(path);
+          }
+        } catch (error) {
+          this.working.delete(path);
+          if (error instanceof FileChangedError) {
+            this.dirty = true;
+            continue;
+          }
+          throw error;
+        }
+        if (items.length === 10) {
+          await send();
+        }
+      }
+      await send();
+    } finally {
+      for (const path of selected) {
+        this.working.delete(path);
+      }
     }
   }
 
@@ -766,62 +1235,149 @@ export class SyncEngine {
     this.busy = true;
     this.dirty = false;
     try {
+      await this.queue.flush();
       this.set_status("Syncing...");
-      if (Date.now() >= this.verify_at) {
-        this.files.reads.clear();
-        this.verify_at = Date.now() + 60000;
+      const read_remote = this.remote_dirty || Date.now() >= this.poll_at;
+      this.remote_dirty = false;
+      if (Date.now() >= this.info_at || read_remote) {
+        await this.prepare();
       }
-      await this.record_local();
-      await this.prepare();
       if (!this.running || this.stopped) {
         return;
       }
-
-      await this.load_policy();
+      if (read_remote) {
+        await this.load_policy();
+      }
       await this.send_pending();
-      let more = true;
-      while (more) {
-        const response = await this.request("GET", "/changes?after=" + this.cursor);
-        if (response.status === 409) {
-          throw new Error("Server change log was reset. Sync needs a check.");
+      if (Date.now() > this.update_at) {
+        this.update_at = Date.now() + 3600000;
+        try {
+          await this.updater.check();
+        } catch (error) {
+          new Notice(String(error));
         }
-        if (response.status !== 200) {
-          throw new Error("Unable to read changes");
-        }
-
-        const changes = response.json as { cursor: number; path: string; revision: string }[];
-        for (const change of changes) {
-          this.heads[change.path] = change.revision;
-          this.cursor = change.cursor;
-        }
-        await this.store.set("heads", this.heads);
-        await this.store.set("cursor", this.cursor);
-        more = changes.length === 500;
       }
+      if (read_remote) {
+        let more = true;
+        let restored = false;
+        while (more) {
+          const response = await this.request("GET", "/changes?after=" + this.cursor);
+          if (response.status === 409 && !restored && (this.info?.protocol ?? 1) >= 2) {
+            await this.restore_snapshot();
+            restored = true;
+            continue;
+          }
+          if (response.status === 409) {
+            throw new Error("Server change log was reset. Sync needs a check.");
+          }
+          if (response.status !== 200 || !Array.isArray(response.json)) {
+            throw new Error("Unable to read changes");
+          }
 
-      const remote: Record<string, FileState> = Object.create(null);
-      for (const revision of Object.values(this.heads)) {
-        const cached = Object.values(this.baselines).find((state) => state.revision === revision);
-        const state = cached ?? await this.codec.decode(revision);
-        remote[state.header.path] = state;
+          const changes = response.json as { cursor: number; path: string; revision: string }[];
+          for (const change of changes) {
+            if (!Number.isSafeInteger(change.cursor) || change.cursor <= this.cursor || typeof change.path !== "string" || typeof change.revision !== "string") {
+              throw new Error("Invalid change log");
+            }
+            this.heads[change.path] = change.revision;
+            this.cursor = change.cursor;
+          }
+          if (changes.length) {
+            await this.store.set_many({ heads: this.heads, cursor: this.cursor });
+          }
+          more = changes.length === 500;
+        }
       }
-      const paths = new Set([...await this.files.scan(), ...Object.keys(this.baselines), ...Object.keys(remote)]);
-      this.paths.reserve(paths);
-      await this.sync_renames(remote);
+      this.poll_at = Date.now() + (this.socket?.readyState === 1 ? 30000 : 10000);
+      this.codec.blocks.on_progress = async () => {
+        if (this.stopped || !this.running) {
+          throw new Error("Sync was closed");
+        }
+        await this.flush_urgent();
+      };
+      const cached_states = new Map(Object.values(this.baselines).map((state) => [state.revision, state]));
+      const known_revisions = new Set(Object.values(this.remote_states).map((state) => state.revision));
+      await this.codec.preload(Object.values(this.heads).filter((revision) => !cached_states.has(revision) && !known_revisions.has(revision)));
+      for (const [path, revision] of Object.entries(this.heads)) {
+        const known = cached_states.get(revision);
+        if (known) {
+          this.remote_states[known.header.path] = known;
+          this.incoming.delete(known.header.path);
+        } else if (!known_revisions.has(revision)) {
+          const object = await this.codec.fetch_object(revision);
+          const header = await this.codec.header(revision);
+          if (object.path !== path) {
+            throw new Error("Change path check failed");
+          }
+          const data = object.mode === "delete" ? null : header.folder ? FOLDER_DATA : BINARY_DATA + header.hash;
+          this.remote_states[header.path] = { revision, data, header, protocol: object.v };
+          this.incoming.set(header.path, revision);
+        }
+      }
+      this.accepting_urgent = true;
+      const sweep = new Set<string>();
+      if (Date.now() >= this.scan_at) {
+        const scanned = await this.files.scan();
+        for (const path of [...scanned, ...this.local_paths, ...Object.keys(this.baselines)]) {
+          sweep.add(path);
+        }
+        this.local_paths = new Set(scanned);
+        this.scan_at = Date.now() + 300000;
+        this.files.reads.clear();
+      }
+      const queued = this.queue.snapshot();
+      const paths = new Set([...Object.keys(queued), ...sweep]);
+      for (const [path, state] of Object.entries(this.remote_states)) {
+        if (this.baselines[path]?.revision !== state.revision) {
+          paths.add(path);
+        }
+      }
+      this.paths.reserve(new Set([...this.local_paths, ...Object.keys(this.baselines), ...Object.keys(this.remote_states)]));
+      this.accepting_urgent = false;
+      await this.urgent_done;
+      await this.sync_renames(this.remote_states);
+      this.accepting_urgent = true;
       const conflicts: string[] = [];
-      const ordered_paths = [...paths].sort((left, right) => right.split("/").length - left.split("/").length);
+      const ordered_paths = [...paths].sort((left, right) => this.priority(left) - this.priority(right) || right.split("/").length - left.split("/").length);
+      await this.send_small_batch(ordered_paths, queued);
       for (const path of ordered_paths) {
         if (!this.running || this.stopped) {
           break;
         }
-
-        if (this.renames.some((rename) => rename.old_path === path || rename.new_path === path)) {
+        if (this.working.has(path) || this.renames.some((rename) => rename.old_path === path || rename.new_path === path)) {
           continue;
         }
-
+        if (!this.files.allowed(path)) {
+          this.queue.acknowledge(path, queued[path]);
+          continue;
+        }
+        this.working.add(path);
         try {
-          await this.sync_path(path, remote[path]);
-          await this.store.set("baselines", this.baselines);
+          await this.record_local([path]);
+          await this.load_remote(path);
+          const previous = this.baselines[path];
+          await this.sync_path(path, this.remote_states[path]);
+          if (previous !== this.baselines[path]) {
+            await this.store.set("baseline-" + path, this.baselines[path]);
+          }
+          if ((this.info?.protocol ?? 1) >= 2 && (this.baselines[path]?.protocol ?? 1) < 2) {
+            this.queue.add([path]);
+          }
+          const local = await this.files.read_local(path);
+          if (local) {
+            this.local_paths.add(path);
+          } else {
+            this.local_paths.delete(path);
+          }
+          if (await matches_state(local?.data ?? null, this.baselines[path])) {
+            this.queue.acknowledge(path, queued[path]);
+            delete this.edits[path];
+            await this.codec.release_downloads(this.baselines[path]?.revision ?? null);
+          }
+          if (this.baselines[path]?.header.binary && !this.baselines[path]?.header.folder) {
+            this.files.reads.delete(this.paths.to_local(path));
+            this.remote_states[path] = this.baselines[path];
+          }
         } catch (error) {
           if (error instanceof FileChangedError) {
             this.dirty = true;
@@ -832,24 +1388,49 @@ export class SyncEngine {
             continue;
           }
           throw error;
+        } finally {
+          const state = this.remote_states[path];
+          if (state?.header.binary && !state.header.folder) {
+            this.remote_states[path] = compact_state(state);
+            this.files.reads.delete(this.paths.to_local(path));
+            if (state.revision && state.revision !== this.baselines[path]?.revision) {
+              this.incoming.set(path, state.revision);
+            }
+          }
+          this.working.delete(path);
         }
       }
+      this.accepting_urgent = false;
+      await this.urgent_done;
+      await this.commits;
+      await this.store.set("edits", this.edits);
+      await this.queue.flush();
+      if (Date.now() >= this.cache_at) {
+        const keep = new Set(Object.values(this.heads));
+        const blocks = new Set<string>();
+        for (const state of Object.values(this.baselines)) {
+          if (state.revision) {
+            keep.add(state.revision);
+          }
+        }
+        for (const id of keep) {
+          const object = await this.store.get<FileObject>("object-" + id);
+          for (const block of object?.chunks ?? []) {
+            blocks.add(block);
+          }
+        }
+        await this.store.clean_cache(keep, blocks);
+        this.cache_at = Date.now() + 3600000;
+      }
+      this.failures = 0;
+      this.retry_at = 0;
       this.connect_events();
-      if (Date.now() > this.update_at) {
-        this.update_at = Date.now() + 3600000;
-        try {
-          await this.updater.check();
-        } catch (error) {
-          new Notice(String(error));
-        }
-      }
-      if (conflicts.length) {
-        this.set_status(conflicts[0]);
-      } else {
-        this.set_status(this.dirty ? "Finishing local changes..." : "Up to date");
-      }
+      this.set_status(conflicts[0] ?? (this.dirty ? "Finishing local changes..." : "Up to date"));
     } catch (error) {
       const message = error instanceof Error ? error.message : "Sync failed";
+      this.remote_dirty = true;
+      this.failures++;
+      this.retry_at = Date.now() + Math.min(30000, 1000 * 2 ** Math.min(this.failures - 1, 5));
       if (message.startsWith("Server vault settings changed") || message.startsWith("Open the vault named") || message.startsWith("Server change log was reset")) {
         this.running = false;
         this.set_status(message);
@@ -857,13 +1438,16 @@ export class SyncEngine {
         this.set_status(message + " Retrying...");
       }
     } finally {
+      this.accepting_urgent = false;
+      await this.urgent_done;
       this.busy = false;
       if (this.stopped) {
+        await this.queue.flush().catch(() => {});
         this.store.close();
       } else if (this.mode_changed && !this.key_dismissed) {
         void this.resume();
       } else if (this.dirty && this.running) {
-        this.changed();
+        this.debounce = window.setTimeout(() => this.poll(), 300);
       }
     }
   }

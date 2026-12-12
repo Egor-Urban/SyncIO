@@ -7,9 +7,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
 from server.core.auth import get_slot, initialize_slot, login, logout
+from server.core.request_limits import LoginLimits
 
 router = APIRouter()
-
+login_limits = LoginLimits()
 
 
 
@@ -28,6 +29,7 @@ def require_slot(request: Request):
 
 def slot_info(slot):
     return {
+        "protocol": 2,
         "epoch": slot["epoch"],
         "initialized": slot["vault_name"] is not None,
         "vault_name": slot["vault_name"],
@@ -77,8 +79,13 @@ class EncryptionRequest(BaseModel):
 
 
 @router.post("/session")
-def open_session(body: LoginRequest):
-    session = login(body.secret, body.password)
+def open_session(body: LoginRequest, request: Request):
+    client = request.client.host if request.client else "unknown"
+    with login_limits.attempt(client) as allowed:
+        if not allowed:
+            raise HTTPException(status_code=404, detail="Unable to connect")
+
+        session = login(body.secret, body.password)
     if session is None:
         raise HTTPException(status_code=404, detail="Unable to connect")
 

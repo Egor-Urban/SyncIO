@@ -39,7 +39,25 @@ export class Updater {
     const directory = this.plugin.manifest.dir!;
     const journal = directory + "/update_backup.json";
     if (await adapter.exists(journal)) {
-      const files = JSON.parse(await adapter.read(journal)) as Record<string, string | null>;
+      const source = await adapter.read(journal);
+      let files: Record<string, string | null>;
+      try {
+        files = JSON.parse(source);
+        if (!files || typeof files["main.js"] !== "string" || !files["main.js"] || typeof files["manifest.json"] !== "string" || files["styles.css"] !== null && typeof files["styles.css"] !== "string") {
+          throw new Error("Invalid update backup");
+        }
+
+        const manifest = JSON.parse(files["manifest.json"]);
+        if (manifest.id !== this.plugin.manifest.id) {
+          throw new Error("Invalid update backup");
+        }
+      } catch {
+        await adapter.write(directory + "/update_backup.invalid.json", source);
+        await adapter.remove(journal);
+        new Notice("SyncIO update backup is not valid. Current plugin files were kept.");
+
+        return;
+      }
       for (const name of ["main.js", "manifest.json", "styles.css"]) {
         if (typeof files[name] === "string") {
           await adapter.write(directory + "/" + name, files[name]!);
