@@ -97,6 +97,7 @@ export class SyncEngine {
   private update_at = 0;
   private verify_at = 0;
   private renames: { old_path: string; new_path: string; mtime?: number }[] = [];
+  private rename_writes = Promise.resolve();
   private files: VaultFiles;
   private paths: PathMap;
   private codec: FileCodec;
@@ -108,7 +109,7 @@ export class SyncEngine {
     this.connection = connection;
     this.updater = new Updater(plugin, connection);
     this.paths = new PathMap(plugin.app.vault.adapter, (aliases) => this.store.set("aliases", aliases));
-    this.files = new VaultFiles(plugin, () => this.policy, this.paths);
+    this.files = new VaultFiles(plugin, () => this.policy, this.paths, (path) => !this.is_renamed(path));
     this.codec = new FileCodec(connection, this.store, this.cipher);
   }
 
@@ -588,26 +589,47 @@ export class SyncEngine {
       return;
     }
 
-    const renamed = await this.paths.renamed(old_path, new_path);
-    old_path = renamed.old_path;
-    new_path = renamed.new_path;
-    const paths = Object.keys(this.baselines).sort((left, right) => right.split("/").length - left.split("/").length);
+    const old_local = old_path;
+    const new_local = new_path;
+    old_path = this.paths.to_remote(old_local);
+    new_path = this.paths.to_remote(new_local);
+    const known = new Set([old_path, ...Object.keys(this.baselines), ...Object.keys(this.remote_states), ...this.local_paths, ...this.working, ...Object.keys(this.queue.snapshot())]);
+    const paths = [...known].sort((left, right) => right.split("/").length - left.split("/").length);
     for (const path of paths) {
       if (path === old_path || path.startsWith(old_path + "/")) {
         this.renames.push({ old_path: path, new_path: new_path + path.slice(old_path.length), mtime: Date.now() });
       }
     }
     const changed = new Set<string>();
-    for (const path of new Set([...paths, ...this.local_paths, ...Object.keys(this.queue.snapshot())])) {
+    for (const path of paths) {
       if (path === old_path || path.startsWith(old_path + "/")) {
         changed.add(path);
         changed.add(new_path + path.slice(old_path.length));
       }
     }
     this.queue.add(changed);
-    await this.store.set("renames", this.renames);
-    this.changed(old_path);
-    this.changed(new_path);
+    this.dirty = true;
+    const saved = this.store.set("renames", this.renames);
+    const operation = this.rename_writes.then(async () => {
+      await saved;
+      await this.paths.renamed(old_local, new_local);
+      const stat = await this.plugin.app.vault.adapter.stat(new_local);
+      if (stat?.type === "folder") {
+        this.queue.add(await this.files.scan(new_local));
+      }
+      await this.queue.flush();
+    });
+    this.rename_writes = operation.catch(() => {});
+    if (this.debounce !== null) {
+      window.clearTimeout(this.debounce);
+    }
+    this.debounce = window.setTimeout(() => this.poll(), 300);
+    await operation;
+  }
+
+
+  private is_renamed(path: string): boolean {
+    return this.renames.some((rename) => path === rename.old_path || path.startsWith(rename.old_path + "/"));
   }
 
 
@@ -784,13 +806,27 @@ export class SyncEngine {
 
 
   async sync_renames(remote: Record<string, FileState>): Promise<void> {
+    const expanded = new Map<object, Set<string>>();
+    let writing;
+    do {
+      writing = this.rename_writes;
+      await writing;
+    } while (writing !== this.rename_writes);
     while (this.renames.length) {
       const rename = this.renames[0];
+      let destination = rename.new_path;
+      for (const next of this.renames.slice(1)) {
+        if (destination === next.old_path || destination.startsWith(next.old_path + "/")) {
+          destination = next.new_path + destination.slice(next.old_path.length);
+        }
+      }
       const before = remote[rename.old_path];
-      const after = remote[rename.new_path];
+      const after = remote[destination];
       let local;
+      let old_local;
       try {
-        local = await this.files.read_local(rename.new_path);
+        local = await this.files.read_local(destination);
+        old_local = await this.files.read_local(rename.old_path);
       } catch (error) {
         if (error instanceof FileChangedError) {
           this.dirty = true;
@@ -799,17 +835,32 @@ export class SyncEngine {
         }
         throw error;
       }
-      if (this.files.allowed(rename.old_path) && this.files.allowed(rename.new_path) && before?.revision === this.baselines[rename.old_path]?.revision && before?.data !== null && local && !await this.files.read_local(rename.old_path) && after?.data == null) {
-        const mtime = Math.max(rename.mtime ?? local.mtime, local.mtime);
-        const deleted = await this.codec.make_object(rename.old_path, before, null, mtime);
-        const created = await this.codec.make_object(rename.new_path, after, local.data, mtime);
-        await this.commit_items([deleted, created]);
-
-        remote[rename.old_path] = deleted.state;
-        remote[rename.new_path] = created.state;
-        this.baselines[rename.old_path] = deleted.state;
-        this.baselines[rename.new_path] = compact_state(created.state);
-        await this.store.set_many({ ["baseline-" + rename.old_path]: deleted.state, ["baseline-" + rename.new_path]: compact_state(created.state) });
+      const seen = expanded.get(rename) ?? new Set<string>();
+      expanded.set(rename, seen);
+      const children = old_local ? [] : Object.keys(remote).filter((path) => path.startsWith(rename.old_path + "/") && remote[path].data !== null && !seen.has(path) && !this.renames.some((item) => item.old_path === path));
+      if (children.length) {
+        for (const path of children) {
+          seen.add(path);
+        }
+        children.sort((left, right) => right.split("/").length - left.split("/").length);
+        this.renames.unshift(...children.map((path) => ({ old_path: path, new_path: rename.new_path + path.slice(rename.old_path.length), mtime: rename.mtime })));
+        await this.store.set("renames", this.renames);
+        continue;
+      }
+      if (rename.old_path !== destination && this.files.allowed(rename.old_path) && this.files.allowed(destination)) {
+        const mtime = Math.max(rename.mtime ?? Date.now(), local?.mtime ?? 0);
+        const items = [];
+        const base = this.baselines[rename.old_path];
+        const same_source = before && (base ? before.revision === base.revision : before.header.folder || local && await matches_state(local.data, before));
+        if (!old_local && before && before.data !== null && same_source) {
+          items.push(await this.codec.make_object(rename.old_path, before, null, mtime));
+        }
+        if (local && after?.data == null) {
+          items.push(await this.codec.make_object(destination, after, local.data, mtime));
+        }
+        if (items.length) {
+          await this.commit_items(items);
+        }
       }
       this.renames.shift();
       await this.store.set("renames", this.renames);
@@ -1100,7 +1151,7 @@ export class SyncEngine {
         }
       }
       for (const path of paths) {
-        if (this.working.has(path) || this.priority(path) > 1 || !this.files.allowed(path)) {
+        if (this.working.has(path) || this.is_renamed(path) || this.priority(path) > 1 || !this.files.allowed(path)) {
           continue;
         }
         const remote_path = await this.cipher.path(path);
@@ -1184,7 +1235,7 @@ export class SyncEngine {
     };
     try {
       for (const path of paths) {
-        if (this.priority(path) > 1 || this.working.has(path) || !this.files.allowed(path) || this.incoming.has(path) || this.renames.some((rename) => rename.old_path === path || rename.new_path === path)) {
+        if (this.priority(path) > 1 || this.working.has(path) || this.is_renamed(path) || !this.files.allowed(path) || this.incoming.has(path) || this.renames.some((rename) => rename.new_path === path)) {
           continue;
         }
         const remote = this.remote_states[path];
@@ -1344,7 +1395,7 @@ export class SyncEngine {
         if (!this.running || this.stopped) {
           break;
         }
-        if (this.working.has(path) || this.renames.some((rename) => rename.old_path === path || rename.new_path === path)) {
+        if (this.working.has(path) || this.is_renamed(path) || this.renames.some((rename) => rename.new_path === path)) {
           continue;
         }
         if (!this.files.allowed(path)) {

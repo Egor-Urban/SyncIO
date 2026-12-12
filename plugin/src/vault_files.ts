@@ -15,13 +15,15 @@ export class VaultFiles {
   private plugin: Plugin;
   private get_policy: () => SyncPolicy;
   readonly paths: PathMap;
+  private can_write: (path: string) => boolean;
   reads = new Map<string, { data: string; mtime: number; size: number }>();
 
 
-  constructor(plugin: Plugin, get_policy: () => SyncPolicy, paths: PathMap) {
+  constructor(plugin: Plugin, get_policy: () => SyncPolicy, paths: PathMap, can_write = (_path: string) => true) {
     this.plugin = plugin;
     this.get_policy = get_policy;
     this.paths = paths;
+    this.can_write = can_write;
   }
 
 
@@ -159,7 +161,7 @@ export class VaultFiles {
   }
 
 
-  async scan(): Promise<string[]> {
+  async scan(directory = ""): Promise<string[]> {
     const result: string[] = [];
     const adapter = this.plugin.app.vault.adapter;
     const visit = async (directory: string): Promise<void> => {
@@ -182,7 +184,7 @@ export class VaultFiles {
         }
       }
     };
-    await visit("");
+    await visit(directory);
 
     return result;
   }
@@ -194,6 +196,9 @@ export class VaultFiles {
     }
 
     const logical = path;
+    if (!this.can_write(logical)) {
+      return false;
+    }
     const current = await this.read_local(logical, true);
     if ((current?.data ?? null) !== before) {
       return false;
@@ -208,7 +213,7 @@ export class VaultFiles {
         return false;
       }
     }
-    if (!this.paths.owns(logical, path)) {
+    if (!this.can_write(logical) || !this.paths.owns(logical, path)) {
       return false;
     }
 
@@ -224,12 +229,12 @@ export class VaultFiles {
         return false;
       }
       const latest = await this.read_local(logical, true);
-      if ((latest?.data ?? null) !== before) {
+      if (!this.can_write(logical) || (latest?.data ?? null) !== before) {
         return false;
       }
 
       if (current.data === FOLDER_DATA) {
-        await this.remove_folder(path);
+        await this.remove_folder(path, logical);
       } else if (file instanceof TFile) {
         await vault.trash(file, false);
       } else if (current) {
@@ -241,7 +246,7 @@ export class VaultFiles {
 
     let replaced = false;
     if (current?.data === FOLDER_DATA && state.data !== FOLDER_DATA) {
-      await this.remove_folder(path);
+      await this.remove_folder(path, logical);
       replaced = true;
     } else if (current && current.data !== FOLDER_DATA && state.data === FOLDER_DATA) {
       if (file) {
@@ -253,6 +258,9 @@ export class VaultFiles {
     }
 
     await this.check_write_path(path);
+    if (!this.can_write(logical)) {
+      return false;
+    }
     const parent = path.split("/").slice(0, -1).join("/");
     if (parent) {
       const parts = parent.split("/");
@@ -260,14 +268,23 @@ export class VaultFiles {
         const directory = parts.slice(0, index).join("/");
         await this.check_write_path(directory);
         if (!await vault.adapter.exists(directory)) {
+          if (!this.can_write(logical)) {
+            return false;
+          }
           await vault.adapter.mkdir(directory);
         }
       }
     }
 
     await this.check_write_path(path);
+    if (!this.can_write(logical)) {
+      return false;
+    }
     if (state.data === FOLDER_DATA) {
       if (!await vault.adapter.exists(path)) {
+        if (!this.can_write(logical)) {
+          return false;
+        }
         if (path.startsWith(vault.configDir + "/")) {
           await vault.adapter.mkdir(path);
         } else {
@@ -306,7 +323,7 @@ export class VaultFiles {
       const changed = new Error("File changed");
       const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       const update = (value: string) => {
-        if (!this.paths.owns(logical, path) || to_base64(new TextEncoder().encode(value)) !== before) {
+        if (!this.can_write(logical) || !this.paths.owns(logical, path) || to_base64(new TextEncoder().encode(value)) !== before) {
           throw changed;
         }
 
@@ -331,7 +348,7 @@ export class VaultFiles {
       }
 
       await this.check_write_path(path);
-      if (!this.paths.owns(logical, path)) {
+      if (!this.can_write(logical) || !this.paths.owns(logical, path)) {
         return false;
       }
 
@@ -351,13 +368,13 @@ export class VaultFiles {
   }
 
 
-  private async remove_folder(path: string): Promise<void> {
+  private async remove_folder(path: string, logical: string): Promise<void> {
     const vault = this.plugin.app.vault;
     const entries = await vault.adapter.list(path);
     if (entries.files.length || entries.folders.length) {
       throw new PathConflictError("Folder is not empty: " + path);
     }
-    if (!await this.paths.exact_exists(path)) {
+    if (!await this.paths.exact_exists(path) || !this.can_write(logical)) {
       throw new FileChangedError("Folder changed");
     }
 
