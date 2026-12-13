@@ -21,7 +21,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
     super(plugin.app, plugin);
     this.connection = connection;
     this.engine = engine;
-    this.transfer = new SetupTransfer(plugin, connection, engine);
+    this.transfer = new SetupTransfer(plugin, connection, engine, () => this.close_settings());
   }
 
 
@@ -173,13 +173,23 @@ export class SyncIOSettingTab extends PluginSettingTab {
         button.setDisabled(true);
         try {
           await this.engine.start(this.encryption, this.key);
-          this.display();
+          if (this.engine.is_running()) {
+            this.close_settings();
+          } else {
+            this.display();
+          }
         } finally {
           button.setDisabled(this.engine.is_running());
         }
       });
     });
     this.transfer.mount(this.containerEl, () => this.encryption, () => this.key);
+  }
+
+
+  private close_settings(): void {
+    const app = this.app as typeof this.app & { setting?: { close(): void } };
+    app.setting?.close();
   }
 
 

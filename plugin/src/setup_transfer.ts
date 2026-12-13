@@ -15,16 +15,18 @@ export class SetupTransfer {
   private plugin: Plugin;
   private connection: Connection;
   private engine: SyncEngine;
+  private on_ready: () => void;
   private view = 0;
   private expires: number | null = null;
   private modal: SetupModal | null = null;
   private output: HTMLElement | null = null;
 
 
-  constructor(plugin: Plugin, connection: Connection, engine: SyncEngine) {
+  constructor(plugin: Plugin, connection: Connection, engine: SyncEngine, on_ready: () => void) {
     this.plugin = plugin;
     this.connection = connection;
     this.engine = engine;
+    this.on_ready = on_ready;
     plugin.register(() => this.close());
   }
 
@@ -146,6 +148,7 @@ export class SetupTransfer {
       throw new Error(this.engine.status);
     }
     new Notice("Settings imported. Sync is on.");
+    this.on_ready();
   }
 
 
