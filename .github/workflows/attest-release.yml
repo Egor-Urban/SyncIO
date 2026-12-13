@@ -1,0 +1,42 @@
+name: Attest SyncIO release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Compare release files with the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" \
+            --pattern main.js --pattern styles.css --dir release-assets
+          cmp main.js release-assets/main.js
+          cmp plugin/styles.css release-assets/styles.css
+
+      - name: Attest main.js and styles.css
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            main.js
+            plugin/styles.css
