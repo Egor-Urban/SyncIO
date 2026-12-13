@@ -13,7 +13,43 @@ from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
 PLUGIN_DIR = PROJECT_DIR / "plugin"
+SERVER_DIR = PROJECT_DIR / "server"
 BUILD_DIR = PROJECT_DIR / "build"
+
+
+
+def copy_server(ready):
+    package = ready / "server"
+    package.mkdir(parents=True)
+    sources = [SERVER_DIR / name for name in ("main.py", "config.py", "migrate.py")]
+    for name in ("api", "core", "vendor"):
+        directory = SERVER_DIR / name
+        if directory.is_symlink():
+            raise ValueError("Server source directory must not be a link")
+        sources.extend(sorted(directory.glob("*.py")))
+    for source in sources:
+        relative = source.relative_to(SERVER_DIR)
+        current = SERVER_DIR
+        for part in relative.parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError("Server source must not be a link")
+        target = package / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    shutil.copy2(SERVER_DIR / "requirements.txt", ready / "requirements.txt")
+    shutil.copy2(PROJECT_DIR / "LICENSE", ready / "LICENSE")
+
+
+def publish_build(ready, target, previous):
+    if target.exists():
+        target.rename(previous)
+    try:
+        ready.rename(target)
+    except OSError:
+        if previous.exists():
+            previous.rename(target)
+        raise
 
 
 
@@ -32,8 +68,9 @@ def main():
     if BUILD_DIR.is_symlink():
         raise ValueError("Build directory must not be a link")
     target = BUILD_DIR / ("syncio-" + version)
-    if target.is_symlink():
-        raise ValueError("Plugin build directory must not be a link")
+    server_target = BUILD_DIR / ("server-" + version)
+    if target.is_symlink() or server_target.is_symlink():
+        raise ValueError("Build target must not be a link")
 
     subprocess.run([npm_path, "run", "build"], cwd=PLUGIN_DIR, check=True)
     BUILD_DIR.mkdir(exist_ok=True)
@@ -43,17 +80,13 @@ def main():
         for name in ("main.js", "manifest.json", "styles.css"):
             shutil.copy2(PLUGIN_DIR / name, ready / name)
         shutil.copy2(PROJECT_DIR / "LICENSE", ready / "LICENSE")
-        if target.exists():
-            target.rename(Path(temporary) / "previous")
-        try:
-            ready.rename(target)
-        except OSError:
-            previous = Path(temporary) / "previous"
-            if previous.exists():
-                previous.rename(target)
-            raise
+        server_ready = Path(temporary) / server_target.name
+        copy_server(server_ready)
+        publish_build(ready, target, Path(temporary) / "previous-plugin")
+        publish_build(server_ready, server_target, Path(temporary) / "previous-server")
 
     print("Plugin build is ready: " + str(target))
+    print("Server build is ready: " + str(server_target))
 
 
 

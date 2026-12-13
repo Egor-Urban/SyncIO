@@ -11,6 +11,9 @@ const build_options = {
   bundle: true,
   format: "cjs",
   target: "es2020",
+  loader: {
+    ".svg": "text",
+  },
   external: [
     "obsidian",
   ],

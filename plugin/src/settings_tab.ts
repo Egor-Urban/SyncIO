@@ -1,7 +1,8 @@
 // ./plugin/src/settings_tab.ts
 
-import { ButtonComponent, Notice, Plugin, PluginSettingTab, Setting, TextComponent } from "obsidian";
+import { addIcon, ButtonComponent, Notice, Plugin, PluginSettingTab, Setting, TextComponent } from "obsidian";
 
+import syncio_icon from "./assets/syncio.svg";
 import { SyncEngine } from "./sync_engine";
 import { Connection } from "./connection";
 import { SetupTransfer } from "./setup_transfer";
@@ -19,6 +20,9 @@ export class SyncIOSettingTab extends PluginSettingTab {
 
   constructor(plugin: Plugin, connection: Connection, engine: SyncEngine) {
     super(plugin.app, plugin);
+    const icon = syncio_icon.replace('width="856" height="856"', 'width="100" height="100" stroke="none"').replace(/\bframe\b/g, "syncio-frame").replace(/\bdots\b/g, "syncio-dots");
+    addIcon("syncio", icon);
+    this.icon = "syncio";
     this.connection = connection;
     this.engine = engine;
     this.transfer = new SetupTransfer(plugin, connection, engine, () => this.close_settings());
