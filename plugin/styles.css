@@ -177,3 +177,61 @@
     flex-basis: 55%;
   }
 }
+
+.syncio-settings .syncio-transfer {
+  margin-top: 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+}
+
+.syncio-settings .syncio-transfer > summary {
+  padding: 10px 12px;
+  background: var(--background-modifier-hover);
+  border-radius: var(--radius-m);
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-semibold);
+  cursor: pointer;
+}
+
+.syncio-settings .syncio-transfer-content {
+  padding: 0 12px 12px;
+  font-size: var(--font-ui-small);
+}
+
+.syncio-settings .syncio-transfer-output {
+  overflow-wrap: anywhere;
+}
+
+.syncio-settings .syncio-setup-link,
+.syncio-setup-modal textarea {
+  width: 100%;
+  min-height: 88px;
+  resize: vertical;
+  font-size: var(--font-ui-small);
+}
+
+.syncio-settings .syncio-setup-code {
+  margin: 10px 0;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-large);
+  font-weight: var(--font-semibold);
+  user-select: text;
+}
+
+.syncio-settings .syncio-transfer-note {
+  margin: 6px 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+
+.syncio-setup-modal .setting-item {
+  display: block;
+}
+
+.syncio-setup-modal .setting-item-control {
+  margin-top: 8px;
+}
+
+.syncio-setup-modal input {
+  width: 100%;
+}

@@ -4,6 +4,7 @@ import { ButtonComponent, Notice, Plugin, PluginSettingTab, Setting, TextCompone
 
 import { SyncEngine } from "./sync_engine";
 import { Connection } from "./connection";
+import { SetupTransfer } from "./setup_transfer";
 
 
 
@@ -13,12 +14,14 @@ export class SyncIOSettingTab extends PluginSettingTab {
   private encryption = false;
   private render_id = 0;
   private connection: Connection;
+  private transfer: SetupTransfer;
 
 
   constructor(plugin: Plugin, connection: Connection, engine: SyncEngine) {
     super(plugin.app, plugin);
     this.connection = connection;
     this.engine = engine;
+    this.transfer = new SetupTransfer(plugin, connection, engine);
   }
 
 
@@ -176,6 +179,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
         }
       });
     });
+    this.transfer.mount(this.containerEl, () => this.encryption, () => this.key);
   }
 
 
@@ -232,6 +236,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
 
 
   hide(): void {
+    this.transfer.close();
     this.render_id += 1;
     this.connection.on_status = null;
     this.engine.on_status = null;

@@ -15,6 +15,7 @@ from fastapi import HTTPException
 
 from server.core.auth import connect_db
 from server.core.events import publish
+from server.core.audit import record_event, record_files
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "vaults"
 SCHEMA_READY = set()
@@ -70,6 +71,7 @@ def save_settings(slot, expected, data, epoch=0):
         connection.notify_slot(slot)
 
     publish(slot)
+    record_event(slot, "Sync settings changed")
 
     return {"revision": revision + 1, "data": data}
 
@@ -87,7 +89,7 @@ def check_path(path):
                 raise HTTPException(400, "Invalid path")
 
 
-def put_object(slot, vault_name, body, transaction=None):
+def put_object(slot, vault_name, body, transaction=None, actions=None):
     path = body["path"]
     revision = body["revision"]
     check_path(path)
@@ -110,10 +112,14 @@ def put_object(slot, vault_name, body, transaction=None):
 
             return {"revision": revision}
 
-        head = connection.execute("SELECT revision FROM heads WHERE slot = ? AND path = ?", (slot, path)).fetchone()
+        head = connection.execute("SELECT heads.revision, objects.mode FROM heads JOIN objects ON objects.slot = heads.slot AND objects.revision = heads.revision WHERE heads.slot = ? AND heads.path = ?", (slot, path)).fetchone()
         current = head[0] if head else None
         if current != body["base"]:
             raise HTTPException(409, "File changed")
+        previous_mode = head[1] if head else None
+        if head and previous_mode is None:
+            previous = connection.execute("SELECT data FROM objects WHERE slot = ? AND revision = ?", (slot, current)).fetchone()
+            previous_mode = json.loads(previous[0])["mode"]
 
         if body["mode"] == "patch" and not current:
             raise HTTPException(400, "Base revision is missing")
@@ -138,8 +144,20 @@ def put_object(slot, vault_name, body, transaction=None):
         connection.execute("INSERT INTO heads VALUES (?, ?, ?) ON CONFLICT(slot, path) DO UPDATE SET revision = excluded.revision", (slot, path, revision))
         connection.notify_slot(slot)
 
+    action = "created"
+    if body["mode"] == "delete":
+        if head and previous_mode != "delete":
+            action = "deleted"
+        else:
+            action = None
+    elif head and previous_mode != "delete":
+        action = "updated"
     if transaction is None:
         publish(slot)
+        if action:
+            record_files(slot, [action])
+    elif actions is not None and action:
+        actions.append(action)
 
     return {"revision": revision}
 
@@ -169,14 +187,16 @@ def changes(slot, after):
 
 
 def put_batch(slot, vault_name, objects):
+    actions = []
     with open_store() as connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.lock_slot(slot)
         results = []
         for body in objects:
-            results.append(put_object(slot, vault_name, body, connection))
+            results.append(put_object(slot, vault_name, body, connection, actions))
 
     publish(slot)
+    record_files(slot, actions)
 
     return results
 
@@ -266,5 +286,7 @@ def enable_encryption(slot, expected_epoch, crypto, settings, expected_revision)
         connection.notify_slot(slot)
 
     publish(slot)
+
+    record_event(slot, "Encryption enabled")
 
     return result

@@ -5,7 +5,7 @@ import logging
 from prompt_toolkit import PromptSession
 from prompt_toolkit.history import DummyHistory
 
-from server.core.auth import change_password, create_slot, delete_slot, list_slots
+from server.core.auth import change_password, change_secret, create_slot, delete_slot, list_slots
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +86,7 @@ class ServerManager:
 
         if await asyncio.to_thread(change_password, slot["secret_hash"], password):
             print("Password changed. All sessions for this slot are closed.")
+            print("Enter the new password on each client by hand.")
         else:
             print("Slot was not found.")
 
@@ -107,10 +108,32 @@ class ServerManager:
             print("Slot was not found.")
 
 
+    async def edit_secret(self):
+        slot = await self.choose_slot()
+        if slot is None:
+            return
+
+        current = await self.session.prompt_async("Current slot secret: ", is_password=True)
+        try:
+            secret = await asyncio.to_thread(change_secret, slot["secret_hash"], current)
+        except ValueError:
+            print("Current secret is not correct.")
+
+            return
+        if secret is None:
+            print("Slot was not found.")
+
+            return
+
+        print(f"New slot secret: {secret}")
+        print("All sessions for this slot are closed. Files were kept.")
+        print("Enter the new secret on each client by hand.")
+
+
     async def run(self):
         while True:
             try:
-                print("\n1. Show slots\n2. Create slot\n3. Change password\n4. Delete slot\n0. Stop server")
+                print("\n1. Show slots\n2. Create slot\n3. Change password\n4. Delete slot\n5. New slot secret\n0. Stop server")
                 choice = (await self.session.prompt_async("> ", is_password=False)).strip()
                 if choice == "0":
                     return
@@ -123,6 +146,8 @@ class ServerManager:
                     await self.edit_password()
                 elif choice == "4":
                     await self.remove_slot()
+                elif choice == "5":
+                    await self.edit_secret()
                 else:
                     print("Choose a menu number.")
             except (KeyboardInterrupt, EOFError):

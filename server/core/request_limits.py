@@ -85,7 +85,7 @@ class RequestLimits:
                     slot = await asyncio.to_thread(get_slot, token.decode("ascii"))
                 except UnicodeDecodeError:
                     pass
-            if slot is None:
+            if slot is None or slot["data_context"] and headers.get(b"x-syncio-data-context") != b"1":
                 response = JSONResponse(status_code=404, content={"detail": "Unable to connect"})
                 await response(scope, receive, send)
 

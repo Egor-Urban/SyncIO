@@ -2,15 +2,18 @@
 
 import base64
 import json
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
 from server.core.auth import get_slot, initialize_slot, login, logout
 from server.core.request_limits import LoginLimits
+from server.core.audit import client_context, record_event
 
 router = APIRouter()
 login_limits = LoginLimits()
+log = logging.getLogger(__name__)
 
 
 
@@ -21,6 +24,8 @@ def require_slot(request: Request):
         slot = get_slot(token)
 
     if slot is None:
+        raise HTTPException(status_code=404, detail="Unable to connect")
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and slot["data_context"] and request.headers.get("x-syncio-data-context") != "1":
         raise HTTPException(status_code=404, detail="Unable to connect")
 
     return slot
@@ -35,6 +40,7 @@ def slot_info(slot):
         "vault_name": slot["vault_name"],
         "encryption": bool(slot["encryption"]),
         "crypto": json.loads(slot["crypto"]) if slot["crypto"] else None,
+        "data_context": slot["data_context"],
     }
 
 
@@ -87,6 +93,7 @@ def open_session(body: LoginRequest, request: Request):
 
         session = login(body.secret, body.password)
     if session is None:
+        log.warning("%s | Login failed", client_context.get())
         raise HTTPException(status_code=404, detail="Unable to connect")
 
     return session
@@ -109,6 +116,7 @@ def initialize(body: InitRequest, slot=Depends(require_slot)):
 
     crypto = body.crypto.model_dump() if body.crypto else None
     updated_slot = initialize_slot(slot["secret_hash"], body.vault_name, body.encryption, crypto, body.settings)
+    record_event(slot["secret_hash"], "Vault setup accepted")
 
     return slot_info(updated_slot)
 
@@ -118,6 +126,7 @@ def initialize(body: InitRequest, slot=Depends(require_slot)):
 def close_session(request: Request, slot=Depends(require_slot)):
     token = request.headers["authorization"].partition(" ")[2]
     logout(token)
+    record_event(slot["secret_hash"], "Logged out; session closed")
 
 
 

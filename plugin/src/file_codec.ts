@@ -26,7 +26,7 @@ export class FileCodec {
     this.store = store;
     this.cipher = cipher;
     this.version = connection.get_version();
-    this.secret = connection.secret;
+    this.secret = connection.get_data_context();
     this.epoch = epoch;
     this.protocol = protocol;
     this.blocks = new BlockTransfer(connection, store, cipher, epoch);

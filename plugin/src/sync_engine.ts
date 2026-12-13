@@ -91,6 +91,7 @@ export class SyncEngine {
   private dirty = false;
   private stopped = false;
   private resuming = false;
+  private setup_busy = false;
   private mode_changed = false;
   private key_dismissed = false;
   private cancel_key: (() => void) | null = null;
@@ -127,7 +128,7 @@ export class SyncEngine {
 
 
   async refresh_info(): Promise<void> {
-    if (this.busy || this.resuming) {
+    if (this.busy || this.resuming || this.setup_busy) {
       return;
     }
 
@@ -148,10 +149,13 @@ export class SyncEngine {
     if (this.stopped) {
       throw new Error("Sync was closed");
     }
+    if (!this.connection.get_token()) {
+      await this.connection.check_connection(true);
+    }
     const previous_info = JSON.stringify(this.info);
     const version = this.connection.get_version();
     const name = this.plugin.app.vault.getName();
-    const namespace = await hash_bytes(new TextEncoder().encode(this.connection.base_url() + "/" + this.connection.secret + "/" + name));
+    const namespace = await hash_bytes(new TextEncoder().encode(this.connection.base_url() + "/" + this.connection.get_data_context() + "/" + name));
     if (this.stopped) {
       throw new Error("Sync was closed");
     }
@@ -235,7 +239,7 @@ export class SyncEngine {
 
 
   async start(encryption: boolean, password: string, automatic = false): Promise<void> {
-    if (this.running || this.busy || this.stopped || this.resuming) {
+    if (this.running || this.busy || this.stopped || this.resuming || this.setup_busy) {
       return;
     }
 
@@ -343,7 +347,7 @@ export class SyncEngine {
 
 
   async resume(): Promise<void> {
-    if (this.busy || this.running || this.stopped || this.resuming || this.key_dismissed) {
+    if (this.busy || this.running || this.stopped || this.resuming || this.key_dismissed || this.setup_busy) {
       return;
     }
 
@@ -515,6 +519,31 @@ export class SyncEngine {
 
   is_running(): boolean {
     return this.running;
+  }
+
+
+  async change_setup(change: () => Promise<void>): Promise<void> {
+    if (this.setup_busy || this.stopped) {
+      throw new Error("Setup is busy. Try again.");
+    }
+
+    this.setup_busy = true;
+    this.invalidate();
+    try {
+      while (this.busy || this.resuming) {
+        if (this.stopped) {
+          throw new Error("Sync was closed");
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 50));
+      }
+      if (this.stopped) {
+        throw new Error("Sync was closed");
+      }
+      this.invalidate();
+      await change();
+    } finally {
+      this.setup_busy = false;
+    }
   }
 
 
@@ -975,7 +1004,8 @@ export class SyncEngine {
         }
 
         this.socket_failures = 0;
-        socket.send(JSON.stringify({ token, after: this.cursor }));
+        const headers = this.connection.client_headers();
+        socket.send(JSON.stringify({ token, after: this.cursor, client_id: headers["X-SyncIO-Client"], platform: headers["X-SyncIO-Platform"] }));
       };
       socket.onmessage = () => {
         this.remote_dirty = true;
@@ -1188,6 +1218,9 @@ export class SyncEngine {
 
 
   poll(): void {
+    if (this.setup_busy) {
+      return;
+    }
     const now = Date.now();
     const paused = now - this.last_poll > 10000;
     this.last_poll = now;
@@ -1287,7 +1320,7 @@ export class SyncEngine {
 
 
   async tick(): Promise<void> {
-    if (this.busy || !this.running || this.stopped) {
+    if (this.busy || !this.running || this.stopped || this.setup_busy) {
       return;
     }
 

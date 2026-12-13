@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from server.api.auth import require_slot
 from server.core.auth import get_slot
+from server.core.audit import client_context, describe_client, record_event
 from server.core.events import subscribe
 from server.core.history import snapshot, existing_chunks
 from server.core.storage import put_chunk, read_chunk, changes, get_settings, put_batch, put_object, read_object, save_settings
@@ -94,6 +95,7 @@ def upload_object(body: ObjectRequest, slot=Depends(require_slot)):
 @router.websocket("/events")
 async def events(websocket: WebSocket):
     await websocket.accept()
+    slot = None
     try:
         token = await asyncio.wait_for(websocket.receive_text(), 10)
         if len(token) > 4096:
@@ -106,6 +108,9 @@ async def events(websocket: WebSocket):
             message = json.loads(token)
             token = message.get("token")
             cursor = message.get("after", 0)
+            headers = {"x-syncio-client": message.get("client_id", ""), "x-syncio-platform": message.get("platform", "unknown")}
+            peer = websocket.client.host if websocket.client else "unknown"
+            client_context.set(describe_client(headers, peer))
         if not isinstance(token, str) or not isinstance(cursor, int) or cursor < 0:
             await websocket.close(code=1008)
 
@@ -117,6 +122,7 @@ async def events(websocket: WebSocket):
 
             return
 
+        record_event(slot["secret_hash"], "Event stream authorized and connected")
         async with subscribe(slot["secret_hash"]) as event:
             receiver = asyncio.create_task(websocket.receive())
             try:
@@ -164,6 +170,9 @@ async def events(websocket: WebSocket):
             await websocket.close(code=1008)
         except (WebSocketDisconnect, RuntimeError):
             pass
+    finally:
+        if slot is not None:
+            record_event(slot["secret_hash"], "Event stream disconnected")
 
 
 

@@ -19,7 +19,7 @@ from server.core.auth import DB_PATH
 from server.core.storage import open_store
 
 TABLES = {
-    "slots": ["secret_hash", "salt", "password_hash", "vault_name", "encryption", "crypto", "epoch"],
+    "slots": ["secret_hash", "salt", "password_hash", "vault_name", "encryption", "crypto", "epoch", "login_hash", "data_context"],
     "sessions": ["token_hash", "secret_hash", "expires"],
     "vault_settings": ["slot", "revision", "data"],
     "objects": ["cursor", "slot", "path", "revision", "base", "data", "created", "mode", "refs"],

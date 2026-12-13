@@ -56,7 +56,7 @@ export class BlockTransfer {
     this.cipher = cipher;
     this.epoch = epoch;
     this.version = connection.get_version();
-    this.secret = connection.secret;
+    this.secret = connection.get_data_context();
   }
 
 

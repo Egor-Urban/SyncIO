@@ -15,6 +15,7 @@ export interface SyncPolicy {
 
 
 export interface SlotInfo {
+  data_context?: string | null;
   protocol?: number;
   epoch?: number;
   initialized: boolean;

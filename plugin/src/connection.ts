@@ -1,8 +1,9 @@
 // ./plugin/src/connection.ts
 
-import { Plugin, requestUrl, RequestUrlResponse } from "obsidian";
+import { Platform, Plugin, requestUrl, RequestUrlResponse } from "obsidian";
 
 import { load_secret_ref } from "./secret_store";
+import { hash_bytes } from "./crypto";
 
 
 
@@ -18,6 +19,10 @@ export class Connection {
   protocol = "http";
   private protocol_address = "";
   private secure_origin = "";
+  private data_context = "";
+  private client_id = "";
+  private context_scope = "";
+  private context_hash = "";
   private token = "";
   private expires_at = 0;
   private generation = 0;
@@ -40,6 +45,13 @@ export class Connection {
     this.protocol = saved?.protocol ?? "http";
     this.server_ip = saved?.server_ip ?? this.server_ip;
     this.server_port = saved?.server_port ?? this.server_port;
+    this.context_scope = saved?.context_scope ?? "";
+    this.context_hash = saved?.context_hash ?? "";
+    this.client_id = saved?.client_id ?? "";
+    if (typeof this.client_id !== "string" || !/^[a-f0-9-]{36}$/.test(this.client_id)) {
+      this.client_id = crypto.randomUUID();
+      await this.save_local({ client_id: this.client_id });
+    }
     this.secure_origin = saved?.secure_origin ?? "";
     if (!this.secure_origin && this.protocol === "https") {
       try {
@@ -89,6 +101,7 @@ export class Connection {
     this.on_settings?.();
     this.token = "";
     this.expires_at = 0;
+    this.data_context = "";
     this.protocol_address = "";
     this.retry_at = Date.now() + 1000;
     this.set_status("Settings changed");
@@ -113,6 +126,21 @@ export class Connection {
   }
 
 
+  async use_settings(server: string, secret: string, password: string): Promise<void> {
+    const url = new URL(server);
+    this.protocol = url.protocol.slice(0, -1);
+    this.secure_origin = this.protocol === "https" ? url.origin : "";
+    this.server_ip = url.hostname;
+    this.server_port = url.port || (this.protocol === "https" ? "443" : "80");
+    this.secret = secret;
+    this.password = password;
+    await this.save_connection();
+    if (this.status === "Unable to save settings") {
+      throw new Error(this.status);
+    }
+  }
+
+
   async send(options: Parameters<typeof requestUrl>[0], timeout_ms = 30000): Promise<RequestUrlResponse> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -120,7 +148,12 @@ export class Connection {
         timer = setTimeout(() => reject(new Error("Server did not answer")), timeout_ms);
       });
 
-      return await Promise.race([requestUrl(options), timeout]);
+      if (typeof options === "string") {
+        options = { url: options };
+      }
+      const request = { ...options, headers: { ...this.client_headers(), ...options.headers } };
+
+      return await Promise.race([requestUrl(request), timeout]);
     } finally {
       clearTimeout(timer);
     }
@@ -176,6 +209,29 @@ export class Connection {
 
   get_token(): string {
     return this.token;
+  }
+
+
+  get_data_context(): string {
+    return this.data_context || this.secret;
+  }
+
+
+  client_headers(): Record<string, string> {
+    let platform = "desktop";
+    if (Platform.isIosApp) {
+      platform = "ios";
+    } else if (Platform.isAndroidApp) {
+      platform = "android";
+    } else if (Platform.isMacOS) {
+      platform = "macos";
+    } else if (Platform.isWin) {
+      platform = "windows";
+    } else if (Platform.isLinux) {
+      platform = "linux";
+    }
+
+    return { "X-SyncIO-Client": this.client_id, "X-SyncIO-Platform": platform, "X-SyncIO-Data-Context": "1" };
   }
 
 
@@ -292,8 +348,27 @@ export class Connection {
       if (session?.status !== 200 || typeof session.json.initialized !== "boolean") {
         throw new Error("Unable to connect");
       }
+      if (session.json.data_context != null && (typeof session.json.data_context !== "string" || !session.json.data_context || session.json.data_context.length > 512)) {
+        throw new Error("Invalid vault context");
+      }
+      const context = session.json.data_context ?? secret;
+      const context_hash = await hash_bytes(new TextEncoder().encode(context));
+      const secret_hash = await hash_bytes(new TextEncoder().encode(secret));
+      const context_scope = base_url + "/" + secret_hash;
+      if (this.context_scope === context_scope && this.context_hash && this.context_hash !== context_hash) {
+        throw new Error("Server data context changed");
+      }
+      if (generation !== this.generation || this.stopped) {
+        return;
+      }
+      if (this.context_scope !== context_scope || this.context_hash !== context_hash) {
+        await this.save_local({ context_scope, context_hash });
+        this.context_scope = context_scope;
+        this.context_hash = context_hash;
+      }
 
       if (generation === this.generation && !this.stopped) {
+        this.data_context = session.json.data_context ?? "";
         this.token = token;
         this.expires_at = expires_at;
         this.retry_at = Date.now() + 30000;

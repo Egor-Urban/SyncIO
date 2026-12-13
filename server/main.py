@@ -1,6 +1,6 @@
 # ./server/main.py
 
-# Version: 0.2.1
+# Version: 0.2.2
 # Project: SyncIO
 # License: MIT
 # Developer: Egor Urban
@@ -19,11 +19,13 @@ from server.api.auth import router as auth_router
 from server.api.sync import router as sync_router
 from server.config import load_config
 from server.core.console import run_console
+from server.core.audit import AuditContext
 from server.core.logging import lifespan
 from server.core.request_limits import RequestLimits
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.add_middleware(RequestLimits)
+app.add_middleware(AuditContext)
 app.include_router(auth_router)
 app.include_router(sync_router)
 

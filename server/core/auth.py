@@ -13,6 +13,7 @@ from pathlib import Path
 from server.config import load_config
 from server.core.database import PostgresConnection
 from server.core.events import publish
+from server.core.audit import record_event
 
 DB_PATH = Path(__file__).resolve().parents[1] / "data" / "auth.sqlite3"
 TOKEN_SECONDS = 3600
@@ -48,6 +49,14 @@ def connect_db():
             if "epoch" not in columns:
                 connection.execute("ALTER TABLE slots ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0")
         connection.execute("CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, expires BIGINT NOT NULL)")
+        for column in ("login_hash", "data_context"):
+            if database_url:
+                connection.execute(f"ALTER TABLE slots ADD COLUMN IF NOT EXISTS {column} TEXT")
+            else:
+                columns = [row["name"] for row in connection.execute("PRAGMA table_info(slots)")]
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE slots ADD COLUMN {column} TEXT")
+        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS slot_login ON slots(login_hash)")
         connection.commit()
         SCHEMA_READY.add(connection.schema_key)
 
@@ -72,6 +81,8 @@ def create_slot(password):
     with connect_db() as connection:
         connection.execute("INSERT INTO slots (secret_hash, salt, password_hash) VALUES (?, ?, ?)", (hash_secret(secret), salt, password_hash))
 
+    record_event(hash_secret(secret), "Slot created")
+
     return secret
 
 
@@ -79,7 +90,7 @@ def create_slot(password):
 def login(secret, password):
     secret_hash = hash_secret(secret)
     with connect_db() as connection:
-        slot = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (secret_hash,)).fetchone()
+        slot = connection.execute("SELECT * FROM slots WHERE login_hash = ? OR (login_hash IS NULL AND secret_hash = ?)", (secret_hash, secret_hash)).fetchone()
         salt = slot["salt"] if slot else "00" * 16
         expected_hash = slot["password_hash"] if slot else "00" * 64
         valid = hmac.compare_digest(hash_password(password, salt), expected_hash)
@@ -87,15 +98,18 @@ def login(secret, password):
             return None
 
         connection.execute("BEGIN IMMEDIATE")
-        connection.lock_slot(secret_hash)
-        current = connection.execute("SELECT salt, password_hash FROM slots WHERE secret_hash = ?", (secret_hash,)).fetchone()
-        if current is None or current["salt"] != salt or current["password_hash"] != expected_hash:
+        slot_id = slot["secret_hash"]
+        connection.lock_slot(slot_id)
+        current = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (slot_id,)).fetchone()
+        if current is None or (current["login_hash"] or slot_id) != secret_hash or current["salt"] != salt or current["password_hash"] != expected_hash:
             return None
 
         token = secrets.token_urlsafe(32)
         expires = int(time.time()) + TOKEN_SECONDS
         connection.execute("DELETE FROM sessions WHERE expires <= ?", (int(time.time()),))
-        connection.execute("INSERT INTO sessions VALUES (?, ?, ?)", (hash_secret(token), secret_hash, expires))
+        connection.execute("INSERT INTO sessions VALUES (?, ?, ?)", (hash_secret(token), slot_id, expires))
+
+    record_event(slot_id, "Logged in; session opened")
 
     return {"token": token, "expires_at": expires}
 
@@ -156,8 +170,32 @@ def change_password(secret_hash, password):
         connection.notify_slot(secret_hash)
 
     publish(secret_hash)
+    if result.rowcount == 1:
+        record_event(secret_hash, "Password changed; all sessions revoked")
 
     return result.rowcount == 1
+
+
+def change_secret(secret_hash, current_secret):
+    new_secret = secrets.token_urlsafe(32)
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.lock_slot(secret_hash)
+        slot = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (secret_hash,)).fetchone()
+        if slot is None:
+            return None
+        if not hmac.compare_digest(slot["login_hash"] or secret_hash, hash_secret(current_secret)):
+            raise ValueError("Current secret is not correct")
+
+        context = slot["data_context"] or current_secret
+        connection.execute("UPDATE slots SET login_hash = ?, data_context = ? WHERE secret_hash = ?", (hash_secret(new_secret), context, secret_hash))
+        connection.execute("DELETE FROM sessions WHERE secret_hash = ?", (secret_hash,))
+        connection.notify_slot(secret_hash)
+
+    publish(secret_hash)
+    record_event(secret_hash, "Secret changed; all sessions revoked")
+
+    return new_secret
 
 
 def delete_slot(secret_hash):
@@ -176,6 +214,8 @@ def delete_slot(secret_hash):
     directory = storage.DATA_DIR / secret_hash
     if directory.exists():
         shutil.rmtree(directory)
+    if result.rowcount == 1:
+        record_event(secret_hash, "Slot deleted; all sessions revoked")
 
     return result.rowcount == 1
 
