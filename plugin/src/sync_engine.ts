@@ -7,7 +7,6 @@ import { decode_text, from_base64, hash_bytes, to_base64, VaultCrypto } from "./
 import { FileCodec } from "./file_codec";
 import { PathMap, PathConflictError } from "./path_map";
 import { FileChangedError, VaultFiles } from "./vault_files";
-import { Updater } from "./updater";
 import { LocalStore } from "./local_store";
 import { ChangeQueue } from "./change_queue";
 import { BINARY_DATA, FileObject, FileState, FOLDER_DATA, SlotInfo, SyncPolicy } from "./sync_types";
@@ -95,8 +94,6 @@ export class SyncEngine {
   private mode_changed = false;
   private key_dismissed = false;
   private cancel_key: (() => void) | null = null;
-  private updater: Updater;
-  private update_at = 0;
   private verify_at = 0;
   private renames: { old_path: string; new_path: string; mtime?: number }[] = [];
   private rename_writes = Promise.resolve();
@@ -109,7 +106,6 @@ export class SyncEngine {
   constructor(plugin: Plugin, connection: Connection) {
     this.plugin = plugin;
     this.connection = connection;
-    this.updater = new Updater(plugin, connection);
     this.paths = new PathMap(plugin.app.vault.adapter, (aliases) => this.store.set("aliases", aliases));
     this.files = new VaultFiles(plugin, () => this.policy, this.paths, (path) => !this.is_renamed(path));
     this.codec = new FileCodec(connection, this.store, this.cipher);
@@ -1355,14 +1351,6 @@ export class SyncEngine {
         await this.load_policy();
       }
       await this.send_pending();
-      if (Date.now() > this.update_at) {
-        this.update_at = Date.now() + 3600000;
-        try {
-          await this.updater.check();
-        } catch (error) {
-          new Notice(String(error));
-        }
-      }
       if (read_remote) {
         let more = true;
         let restored = false;

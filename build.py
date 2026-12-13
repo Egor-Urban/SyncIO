@@ -1,6 +1,6 @@
 # ./build.py
 
-# Version: 1.0.0
+# Version: 1.0.1
 # Project: SyncIO
 # Developer: Egor Urban
 
@@ -15,6 +15,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 PLUGIN_DIR = PROJECT_DIR / "plugin"
 SERVER_DIR = PROJECT_DIR / "server"
 BUILD_DIR = PROJECT_DIR / "build"
+LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES")
 
 
 
@@ -38,7 +39,8 @@ def copy_server(ready):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
     shutil.copy2(SERVER_DIR / "requirements.txt", ready / "requirements.txt")
-    shutil.copy2(PROJECT_DIR / "LICENSE", ready / "LICENSE")
+    for name in LICENSE_FILES:
+        shutil.copy2(PROJECT_DIR / name, ready / name)
 
 
 def publish_build(ready, target, previous):
@@ -54,8 +56,8 @@ def publish_build(ready, target, previous):
 
 
 def main():
-    manifest = json.loads((PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8"))
-    package = json.loads((PLUGIN_DIR / "package.json").read_text(encoding="utf-8"))
+    manifest = json.loads((PROJECT_DIR / "manifest.json").read_text(encoding="utf-8"))
+    package = json.loads((PROJECT_DIR / "package.json").read_text(encoding="utf-8"))
     version = manifest.get("version", "")
     if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", version):
         raise ValueError("Invalid plugin version")
@@ -72,14 +74,14 @@ def main():
     if target.is_symlink() or server_target.is_symlink():
         raise ValueError("Build target must not be a link")
 
-    subprocess.run([npm_path, "run", "build"], cwd=PLUGIN_DIR, check=True)
+    subprocess.run([npm_path, "run", "build"], cwd=PROJECT_DIR, check=True)
     BUILD_DIR.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".syncio-", dir=BUILD_DIR) as temporary:
         ready = Path(temporary) / target.name
         ready.mkdir()
-        for name in ("main.js", "manifest.json", "styles.css"):
-            shutil.copy2(PLUGIN_DIR / name, ready / name)
-        shutil.copy2(PROJECT_DIR / "LICENSE", ready / "LICENSE")
+        for name in ("main.js", "manifest.json", *LICENSE_FILES):
+            shutil.copy2(PROJECT_DIR / name, ready / name)
+        shutil.copy2(PLUGIN_DIR / "styles.css", ready / "styles.css")
         server_ready = Path(temporary) / server_target.name
         copy_server(server_ready)
         publish_build(ready, target, Path(temporary) / "previous-plugin")

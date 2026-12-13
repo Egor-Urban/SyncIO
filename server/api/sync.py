@@ -3,7 +3,6 @@
 import asyncio
 import json
 import threading
-from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -205,16 +204,6 @@ async def stream_events(websocket):
     finally:
         if slot is not None:
             record_event(slot["secret_hash"], "Event stream disconnected")
-
-
-
-@router.get("/release")
-def get_release(slot=Depends(require_slot)):
-    path = Path(__file__).resolve().parents[1] / "data" / "releases" / "latest.json"
-    if not path.is_file():
-        raise HTTPException(404, "Unable to connect")
-
-    return json.loads(path.read_text(encoding="utf-8"))
 
 
 

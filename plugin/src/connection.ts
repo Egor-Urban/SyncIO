@@ -10,8 +10,8 @@ import { check_transport } from "./network_policy";
 
 export class Connection {
   private plugin: Plugin;
-  server_ip = "127.0.0.1";
-  server_port = "8000";
+  server_ip = "";
+  server_port = "";
   secret = "";
   password = "";
   status = "Enter connection settings";
@@ -119,13 +119,18 @@ export class Connection {
   }
 
 
+  private get effective_port(): string {
+    return this.server_port.trim() || "443";
+  }
+
+
   base_url(): string {
     let host = this.server_ip.trim();
     if (host.includes(":") && !host.startsWith("[")) {
       host = `[${host}]`;
     }
 
-    return new URL(`${this.protocol}://${host}:${this.server_port}`).origin;
+    return new URL(`${this.protocol}://${host}:${this.effective_port}`).origin;
   }
 
 
@@ -134,7 +139,7 @@ export class Connection {
     this.protocol = url.protocol.slice(0, -1);
     this.secure_origin = this.protocol === "https" ? url.origin : "";
     this.server_ip = url.hostname;
-    this.server_port = url.port || (this.protocol === "https" ? "443" : "80");
+    this.server_port = url.port || (this.protocol === "http" ? "80" : "");
     this.secret = secret;
     this.password = password;
     this.context_scope = url.host + "/" + await hash_bytes(new TextEncoder().encode(secret));
@@ -160,7 +165,7 @@ export class Connection {
       }
       check_transport(options.url);
       let identity = {};
-      if (new URL(options.url).origin === this.base_url()) {
+      if (this.server_ip.trim() && new URL(options.url).origin === this.base_url()) {
         identity = this.client_headers();
       }
       const request = { ...options, headers: { ...identity, ...options.headers } };
@@ -319,7 +324,8 @@ export class Connection {
       return;
     }
 
-    if (!this.secret || !this.password) {
+    const host = this.server_ip.trim();
+    if (!host || !this.secret || !this.password) {
       this.set_status("Enter connection settings");
 
       return;
@@ -330,8 +336,7 @@ export class Connection {
     const password = this.password;
     this.set_status("Checking...");
     try {
-      const host = this.server_ip.trim();
-      const port_text = this.server_port.trim();
+      const port_text = this.effective_port;
       const port = Number(port_text);
       if (!/^[a-zA-Z0-9.:[\]-]+$/.test(host) || !/^\d+$/.test(port_text) || port < 1 || port > 65535) {
         throw new Error("Invalid connection settings");

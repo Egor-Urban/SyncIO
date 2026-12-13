@@ -4,6 +4,7 @@ import { MarkdownView, Plugin, TFile } from "obsidian";
 
 import { from_base64, to_base64 } from "./crypto";
 import { PathMap, PathConflictError } from "./path_map";
+import { is_syncio_plugin } from "./sync_policy";
 import { FileState, FOLDER_DATA, MAX_FILE_SIZE, SyncPolicy } from "./sync_types";
 
 
@@ -52,7 +53,7 @@ export class VaultFiles {
 
     const parts = relative.split("/");
     if (parts[0] === "plugins") {
-      if (parts[1]?.toLowerCase() === this.plugin.manifest.id.toLowerCase()) {
+      if (parts[1] && is_syncio_plugin(parts[1])) {
         return false;
       }
 

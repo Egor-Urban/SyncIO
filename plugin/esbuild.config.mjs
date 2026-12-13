@@ -1,11 +1,12 @@
 // ./plugin/esbuild.config.mjs
 
+import { readFileSync } from "node:fs";
 import { build, context } from "esbuild";
 
 const is_production = process.argv[2] === "production";
 const build_options = {
   entryPoints: [
-    "src/main.ts",
+    "plugin/src/main.ts",
   ],
   outfile: "main.js",
   bundle: true,
@@ -21,7 +22,12 @@ const build_options = {
 };
 
 if (is_production) {
-  await build(build_options);
+  const license = readFileSync(new URL("../LICENSE", import.meta.url), "utf8").trimEnd();
+  const notices = readFileSync(new URL("../THIRD_PARTY_NOTICES", import.meta.url), "utf8").trimEnd();
+  await build({
+    ...build_options,
+    banner: { js: `/*!\n${license}\n\n${notices}\n*/` },
+  });
 } else {
   const build_context = await context(build_options);
   await build_context.watch();

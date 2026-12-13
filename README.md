@@ -5,13 +5,12 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/SyncIO-1.0.0-a777f2" alt="SyncIO 1.0.0">
+  <img src="https://img.shields.io/badge/SyncIO-1.0.1-a777f2" alt="SyncIO 1.0.1">
   <img src="https://img.shields.io/badge/Obsidian-1.11.4%2B-7c3aed" alt="Obsidian 1.11.4 or newer">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776ab" alt="Python 3.11 or newer">
   <img src="https://img.shields.io/badge/TypeScript-5.9.3-3178c6" alt="TypeScript 5.9.3">
   <img src="https://img.shields.io/badge/FastAPI-0.167.0-009688" alt="FastAPI 0.167.0">
   <img src="https://img.shields.io/badge/Uvicorn-0.56.0-4051b5" alt="Uvicorn 0.56.0">
-  <img src="https://img.shields.io/badge/cryptography-50.0.2-555555" alt="cryptography 50.0.2">
 </p>
 
 <p align="center"><strong>SyncIO - Seamless by design</strong></p>
@@ -30,15 +29,17 @@ Set it up once, then keep writing. SyncIO sends changes in the background. You c
 
 SyncIO runs while Obsidian is open and the plugin is active. A phone may pause Obsidian in the background. Sync continues when you open it again.
 
+SyncIO is free. To sync, you need a self-hosted SyncIO server and a slot secret and password created by its operator. See [network use and privacy](#network-use-and-privacy) for the data sent to that server.
+
 ## Installation
 
 Set up the server first. Then install the plugin on each device.
 
 ### 1. Install the server
 
-Use Python 3.11 or newer. Copy the `server-1.0.0` folder from the build or release to your server. It contains `requirements.txt` and a `server` folder with the code.
+Use Python 3.11 or newer. Copy the `server-1.0.1` folder from the build to your server. If using a [GitHub release](https://github.com/Egor-Urban/SyncIO/releases), extract the server archive first. The folder contains `requirements.txt` and a `server` folder with the code.
 
-Open a terminal in `server-1.0.0` and run:
+Open a terminal in `server-1.0.1` and run the following commands.
 
 ```bash
 python3 -m venv .venv
@@ -73,7 +74,7 @@ Point the domain to your server and allow Caddy to receive traffic on ports 80 a
 
 This example is for Caddy and SyncIO on the same machine, without containers. With Docker, use the actual backend address and trust only the proxy's address. Do not expose port 8000 or the database to the internet.
 
-Start SyncIO from `server-1.0.0`:
+Start SyncIO from `server-1.0.1`.
 
 ```bash
 python server/main.py
@@ -93,7 +94,7 @@ For a manual install:
 
 1. Close Obsidian on the device.
 2. Open your vault folder and create `.obsidian/plugins/syncio/` if it does not exist.
-3. Copy the files from `syncio-1.0.0` into that folder. Put `main.js`, `manifest.json`, and `styles.css` directly inside `syncio`, without another folder level.
+3. Copy `main.js`, `manifest.json`, and `styles.css` from `syncio-1.0.1` or the [GitHub release](https://github.com/Egor-Urban/SyncIO/releases) directly into the `syncio` folder.
 4. Open Obsidian. In **Settings > Community plugins**, turn off Restricted mode and enable **SyncIO**.
 5. Open **Settings > SyncIO**.
 
@@ -104,7 +105,8 @@ When SyncIO is available in the Community plugins store, you can also search for
 You need Python 3.11 or newer and Node.js with npm. From the project root, run:
 
 ```bash
-npm --prefix plugin ci
+npm ci
+npm test
 python3 build.py
 ```
 
@@ -112,8 +114,8 @@ The script uses the version in the plugin manifest and creates:
 
 ```text
 build/
-  syncio-1.0.0/
-  server-1.0.0/
+  syncio-1.0.1/
+  server-1.0.1/
 ```
 
 The server build has no real configs, databases, logs, or caches. In the source checkout, install server dependencies with `python -m pip install -r server/requirements.txt` inside a Python virtual environment, then run `python server/main.py`.
@@ -136,8 +138,8 @@ The small block at the top shows the connection and sync state:
 
 | Field or button | What it does |
 | --- | --- |
-| IP | The server IP or domain, such as `sync.example.com`. |
-| Port | The port used by the client. Use `443` for the Caddy example. |
+| IP | Enter your server's IP address or domain, such as `sync.example.com`. |
+| Port | Leave blank to use `443`. Enter a value if your server listens on another port. |
 | Secret | The slot secret created in the server menu. |
 | Password | The password for that slot. |
 | Check | Tests the connection and reads the server setup. It does not start the first sync. |
@@ -164,7 +166,7 @@ When another device joins an encrypted vault, it needs the same key. SyncIO asks
 | Switch or list | What it does |
 | --- | --- |
 | Sync plugins | Allows sync for the plugins selected below it. |
-| Plugin list | Chooses which plugin folders to sync. |
+| Plugin list | Chooses which other plugin folders to sync. Install SyncIO on each device. |
 | Sync themes | Allows sync for the themes selected below it. |
 | Theme list | Chooses which theme folders to sync. |
 | Sync other config files | Syncs other files in the vault's Obsidian config folder. |
@@ -213,8 +215,6 @@ When started without an interactive terminal, SyncIO runs without the menu. Crea
 
 SQLite is used by default. Runtime files are created inside `server/data/`, and logs go to `server/logs/`. Keep these folders between server updates. Back up the full data folder while the server is stopped. If you use PostgreSQL, back up that database too.
 
-Logs show client IDs, platforms, IP addresses, login events, and file action counts. They do not include file names, passwords, slot secrets, or vault keys.
-
 Useful optional fields in `server/config.json`:
 
 | Field | Default or use |
@@ -229,6 +229,14 @@ To move existing SQLite data to PostgreSQL, stop the server and make a backup fi
 
 Files larger than 256 MiB are not synced. Local files are kept. Sync and version history are not a full backup.
 
+## Network use and privacy
+
+The plugin connects to the SyncIO server you configure. It uses HTTPS for login and file sync and a WebSocket for change notifications. HTTP is available for local network testing. If you import a setup link, SyncIO contacts the server in that link to retrieve the temporary share needed to decrypt the link. SyncIO has no developer-operated telemetry service.
+
+The server receives the slot secret and password for login. During sync it receives the vault name, a generated client ID, the device platform, selected sync settings, and changes to vault files. With vault encryption enabled, SyncIO encrypts file contents and sync settings and protects file paths on the device before upload. The server still sees the vault name, transfer sizes, timing, and client information. The vault encryption key stays on your devices.
+
+The server operator controls storage, backups, and access to logs. Server logs record client IDs, platforms, IP addresses, login events, and file action counts for diagnostics. They omit file names, passwords, slot secrets, and vault encryption keys. Use a server you trust.
+
 ## Technical overview
 
 | Part | Technology |
@@ -241,7 +249,7 @@ Files larger than 256 MiB are not synced. Local files are kept. Sync and version
 | Server menu | prompt_toolkit |
 | Logs | PyLogger |
 | Text changes | The `diff` library and three-way merge |
-| Encryption | Web Crypto on the client and the Python `cryptography` library in server tools |
+| Encryption | Web Crypto on the client |
 
 SyncIO watches file events and groups short bursts of changes. It saves pending work locally, sends changes to the server, and reads remote changes using a saved position in the change list. WebSocket notices tell other active devices when to check for new work. Timed checks help when a connection is lost.
 
@@ -250,3 +258,7 @@ Text files can use line-based patches. Binary files are split into blocks, so a 
 With encryption on, the client uses AES-256-GCM with a fresh random nonce for each encrypted value. PBKDF2-HMAC-SHA256 with 600,000 rounds derives keys from the vault key. HMAC-SHA256 protects path names. The server stores encrypted file data and cannot perform the text merge; the clients do it. The server can still see the vault name, data sizes, timing, and client information.
 
 HTTPS protects the network connection, even when file encryption is off. Slot passwords use scrypt, sessions expire and renew, and the server limits login attempts, request sizes, and active connections. Use HTTPS and a strong vault key for private data. Encryption does not lock your local vault or isolate it from other Obsidian plugins.
+
+## License
+
+SyncIO is available under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES) for the licenses of bundled components.

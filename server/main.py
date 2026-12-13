@@ -1,6 +1,6 @@
 # ./server/main.py
 
-# Version: 1.0.0
+# Version: 1.0.1
 # Project: SyncIO
 # Developer: Egor Urban
 
@@ -23,7 +23,7 @@ from server.core.logging import lifespan
 from server.core.request_limits import RequestLimits
 from server.core.security import PrivateAPI, SecureTransport
 
-app = PrivateAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan, version="1.0.0")
+app = PrivateAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan, version="1.0.1")
 app.add_middleware(RequestLimits)
 app.add_middleware(AuditContext)
 app.add_middleware(SecureTransport)

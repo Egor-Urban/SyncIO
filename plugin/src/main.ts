@@ -1,7 +1,7 @@
 // ./plugin/src/main.ts
 
 /*
- * Version: 1.0.0
+ * Version: 1.0.1
  * Project: SyncIO
  * Developer: Egor Urban
  */
@@ -9,7 +9,6 @@
 import { Plugin, TFolder } from "obsidian";
 
 import { Connection } from "./connection";
-import { Updater } from "./updater";
 import { SyncEngine } from "./sync_engine";
 import { SyncIOSettingTab } from "./settings_tab";
 
@@ -23,7 +22,6 @@ export default class SyncIOPlugin extends Plugin {
   async onload(): Promise<void> {
     const connection = new Connection(this);
     this.connection = connection;
-    await new Updater(this, connection).recover();
     await connection.load();
     const engine = new SyncEngine(this, connection);
     this.engine = engine;

@@ -10,10 +10,14 @@ const esbuild = require("esbuild");
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "syncio-security-"));
 const modules = {};
-for (const name of ["crypto", "setup_data", "network_policy", "text_patch", "block_transfer", "connection"]) {
+for (const name of ["crypto", "setup_data", "network_policy", "text_patch", "block_transfer", "sync_policy", "vault_files", "connection"]) {
   const file = path.join(directory, name + ".cjs");
   esbuild.buildSync({ entryPoints: [path.join(__dirname, "../src/", name + ".ts")], outfile: file, bundle: true, format: "cjs", platform: "node", external: ["obsidian"] });
-  if (name !== "connection") {
+  if (name === "vault_files") {
+    const output = { exports: {} };
+    vm.runInNewContext(fs.readFileSync(file, "utf8"), { module: output, require: () => ({}) });
+    modules[name] = output.exports;
+  } else if (name !== "connection") {
     modules[name] = require(file);
   }
 }
@@ -129,6 +133,56 @@ test("oversized binary manifests are rejected before allocation or download", as
 });
 
 
+test("connection starts blank and uses port 443 until the user supplies another port", async () => {
+  const fixture = connection_fixture(async () => ({ status: 404 }));
+  const client = fixture.connection;
+  await client.load();
+  assert.equal(client.server_ip, "");
+  assert.equal(client.server_port, "");
+  client.secret = "private-slot-secret";
+  client.password = "private-server-password";
+  await client.check_connection(true);
+  assert.deepEqual(fixture.calls, []);
+
+  await client.send({ url: "https://server.example/transfers/redeem", method: "POST" });
+  assert(!("X-SyncIO-Client" in fixture.calls[0].headers));
+
+  client.server_ip = "server.example";
+  client.server_port = " ";
+  await client.save_connection();
+  await client.check_connection(true);
+  assert.equal(fixture.calls[1].url, "https://server.example/session");
+  assert.equal(client.base_url(), "https://server.example");
+
+  client.server_port = "8443";
+  await client.save_connection();
+  await client.check_connection(true);
+  assert.equal(fixture.calls.at(-1).url, "https://server.example:8443/session");
+  client.stop();
+});
+
+
+test("legacy sync policies exclude SyncIO without removing other choices", () => {
+  const { read_policy } = modules.sync_policy;
+  const policy = read_policy({ plugins: ["syncio", "SyncIO", "calendar"], themes: ["syncio"], configs: true });
+  assert.deepEqual(policy.plugins, ["calendar"]);
+  assert.deepEqual(policy.themes, ["syncio"]);
+  assert.equal(policy.plugins_enabled, true);
+  assert.equal(read_policy({ plugins: ["SyncIO"], themes: [], configs: false }).plugins_enabled, false);
+});
+
+
+test("vault sync refuses SyncIO files even if an old policy explicitly includes them", () => {
+  const { VaultFiles } = modules.vault_files;
+  const plugin = { manifest: { id: "syncio", dir: ".obsidian/plugins/local-syncio" }, app: { vault: { configDir: ".obsidian" } } };
+  const policy = { plugins: ["SyncIO", "local-syncio", "calendar"], plugins_enabled: true };
+  const files = new VaultFiles(plugin, () => policy, {});
+  assert.equal(files.allowed(".obsidian/plugins/SyncIO/main.js"), false);
+  assert.equal(files.allowed(".obsidian/plugins/local-syncio/manifest.json"), false);
+  assert.equal(files.allowed(".obsidian/plugins/calendar/main.js"), true);
+});
+
+
 test("connection never sends credentials over public HTTP or after a certificate error", async () => {
   for (const [host, message] of [["public.example", "network unavailable"], ["192.168.1.10", "ERR_CERT_AUTHORITY_INVALID"]]) {
     const fixture = connection_fixture(async () => { throw new Error(message); });
@@ -140,6 +194,7 @@ test("connection never sends credentials over public HTTP or after a certificate
     await client.save_connection();
     await client.check_connection(true);
     assert.notEqual(client.status, "✅ Connected");
+    assert(fixture.calls.length > 0);
     assert(fixture.calls.every((call) => call.url.startsWith("https:")));
     assert(!fixture.calls.some((call) => call.method === "POST"));
     assert(!JSON.stringify(fixture.saved()).includes(client.password));
@@ -160,6 +215,7 @@ test("data context is pinned and secrets are kept out of plugin settings", async
   });
   const client = fixture.connection;
   await client.load();
+  client.server_ip = "server.example";
   client.secret = "private-slot-secret";
   client.password = "private-server-password";
   await client.save_connection();

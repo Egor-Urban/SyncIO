@@ -1,0 +1,18 @@
+{
+  "name": "syncio",
+  "version": "1.0.1",
+  "private": true,
+  "scripts": {
+    "dev": "node plugin/esbuild.config.mjs",
+    "build": "tsc -p plugin/tsconfig.json --noEmit && node plugin/esbuild.config.mjs production",
+    "test": "node --test plugin/tests/security.cjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "obsidian": "1.16.0",
+    "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "diff": "^9.0.0"
+  }
+}

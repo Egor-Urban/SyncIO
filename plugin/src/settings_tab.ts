@@ -6,6 +6,7 @@ import syncio_icon from "./assets/syncio.svg";
 import { SyncEngine } from "./sync_engine";
 import { Connection } from "./connection";
 import { SetupTransfer } from "./setup_transfer";
+import { is_syncio_plugin } from "./sync_policy";
 
 
 
@@ -16,6 +17,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
   private render_id = 0;
   private connection: Connection;
   private transfer: SetupTransfer;
+  private own_plugin_folder: string;
 
 
   constructor(plugin: Plugin, connection: Connection, engine: SyncEngine) {
@@ -25,6 +27,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
     this.icon = "syncio";
     this.connection = connection;
     this.engine = engine;
+    this.own_plugin_folder = plugin.manifest.dir?.split("/").pop()?.toLowerCase() ?? plugin.manifest.id.toLowerCase();
     this.transfer = new SetupTransfer(plugin, connection, engine, () => this.close_settings());
   }
 
@@ -68,7 +71,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
     ip_input.inputEl.setAttribute("aria-label", "IP");
     ip_input.inputEl.autocapitalize = "off";
     ip_input.inputEl.spellcheck = false;
-    ip_input.setPlaceholder("192.168.1.10").setValue(plugin.server_ip).onChange((value) => {
+    ip_input.setValue(plugin.server_ip).onChange((value) => {
       plugin.server_ip = value;
       void plugin.save_connection();
     });
@@ -224,7 +227,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
     }
 
     for (const id of [...ids].sort()) {
-      if (id === "syncio") {
+      if (kind === "plugins" && (is_syncio_plugin(id) || id.toLowerCase() === this.own_plugin_folder)) {
         continue;
       }
 
