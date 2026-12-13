@@ -1,6 +1,7 @@
 # ./.gitignore
 
 /install_plugin.py
+/build/
 .DS_Store
 .env
 .env.*
