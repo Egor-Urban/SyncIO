@@ -69,6 +69,7 @@ export class SyncEngine {
   private urgent = false;
   private commits = Promise.resolve();
   private poll_at = 0;
+  private last_poll = Date.now();
   private info_at = 0;
   private resume_at = 0;
   private cache_at = 0;
@@ -1187,6 +1188,13 @@ export class SyncEngine {
 
 
   poll(): void {
+    const now = Date.now();
+    const paused = now - this.last_poll > 10000;
+    this.last_poll = now;
+    if (paused && !this.stopped) {
+      this.changed();
+      this.resume_at = 0;
+    }
     if (this.stopped || this.busy || this.resuming || Date.now() < this.retry_at) {
       return;
     }

@@ -378,6 +378,6 @@ export class VaultFiles {
       throw new FileChangedError("Folder changed");
     }
 
-    await vault.adapter.rmdir(path, false);
+    await vault.adapter.trashLocal(path);
   }
 }
