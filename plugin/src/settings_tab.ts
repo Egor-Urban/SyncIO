@@ -11,7 +11,7 @@ import { SyncPolicy } from "./sync_types";
 
 
 
-type SettingsRow = Omit<SettingDefinitionRender, "render"> & { render: (setting: Setting) => void };
+type SettingsRow = Omit<SettingDefinitionRender, "render"> & { render: (setting: Setting) => void | (() => void) };
 type SettingsSection = Omit<SettingDefinitionGroup, "items" | "type"> & { type: "group"; items: SettingsRow[] };
 
 
@@ -20,6 +20,8 @@ export class SyncIOSettingTab extends PluginSettingTab {
   private key = "";
   private encryption = false;
   private start_button: ButtonComponent | null = null;
+  private custom_rows = new WeakMap<HTMLElement, () => void>();
+  private visible = false;
   private connection: Connection;
   private transfer: SetupTransfer;
   private own_plugin_folder: string;
@@ -44,7 +46,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
       type: "group", heading: "Connection", cls: "syncio-section", items: [
         {
           name: "Server address", aliases: ["IP", "Port"],
-          render: (setting) => this.render_address(this.custom_row(setting)),
+          render: (setting) => this.render_custom(setting, (container) => this.render_address(container)),
         },
         ...(["secret", "password"] as const).map((field): SettingsRow => ({
           name: field === "secret" ? "Secret" : "Password",
@@ -141,10 +143,14 @@ export class SyncIOSettingTab extends PluginSettingTab {
             {
               name: kind === "plugins" ? "Plugin selection" : "Theme selection",
               visible: () => this.engine.policy[flag],
-              render: (setting) => {
-                const choices = this.custom_row(setting).createDiv({ cls: "syncio-choices" });
-                void this.show_choices(kind, this.engine.policy[kind], choices).catch((error) => new Notice(String(error)));
-              },
+              render: (setting) => this.render_custom(setting, (container) => {
+                const choices = container.createDiv({ cls: "syncio-choices" });
+                void this.show_choices(kind, this.engine.policy[kind], choices).catch((error) => {
+                  if (choices.isConnected) {
+                    new Notice(String(error));
+                  }
+                });
+              }),
             },
           ];
         }),
@@ -160,12 +166,12 @@ export class SyncIOSettingTab extends PluginSettingTab {
     };
 
     return [
-      { name: "Connection status", searchable: false, render: (setting) => this.render_status(this.custom_row(setting)) },
+      { name: "Connection status", searchable: false, render: (setting) => this.render_custom(setting, (container) => this.render_status(container)) },
       connection, encryption, sync,
-      { name: "Start sync", render: (setting) => this.render_start(this.custom_row(setting)) },
+      { name: "Start sync", render: (setting) => this.render_custom(setting, (container) => this.render_start(container)) },
       {
         name: "Transfer settings", aliases: ["Create link", "Import settings"],
-        render: (setting) => this.transfer.mount(this.custom_row(setting), () => this.encryption, () => this.key),
+        render: (setting) => this.render_custom(setting, (container) => this.transfer.mount(container, () => this.encryption, () => this.key)),
       },
     ];
   }
@@ -206,6 +212,9 @@ export class SyncIOSettingTab extends PluginSettingTab {
 
 
   private refresh_settings(): void {
+    if (!this.visible) {
+      return;
+    }
     if (requireApiVersion("1.13.0")) {
       this.update();
     } else {
@@ -219,18 +228,32 @@ export class SyncIOSettingTab extends PluginSettingTab {
       await this.engine.save_policy(policy);
     } catch (error) {
       new Notice(String(error));
+      this.refresh_settings();
     }
-    this.refresh_settings();
   }
 
 
-  private custom_row(setting: Setting): HTMLElement {
+  private render_custom(setting: Setting, render: (container: HTMLElement) => void | (() => void)): () => void {
     setting.setClass("syncio-custom-row");
-    return setting.settingEl;
+    const row = setting.settingEl;
+    this.custom_rows.get(row)?.();
+    const container = row.createDiv({ cls: "syncio-row-content" });
+    const unmount = render(container);
+    const cleanup = () => {
+      if (this.custom_rows.get(row) === cleanup) {
+        this.custom_rows.delete(row);
+        unmount?.();
+        container.remove();
+      }
+    };
+    this.custom_rows.set(row, cleanup);
+
+    return cleanup;
   }
 
 
-  private render_status(container: HTMLElement): void {
+  private render_status(container: HTMLElement): () => void {
+    this.visible = true;
     const plugin = this.connection;
     const status = container.createDiv({ cls: "syncio-status", attr: { role: "status", "aria-live": "polite", "aria-atomic": "true" } });
     const connection_status = status.createDiv({ cls: "syncio-status-title" });
@@ -247,8 +270,9 @@ export class SyncIOSettingTab extends PluginSettingTab {
         state = "error";
       }
       status.setAttribute("data-state", state);
-      connection_status.setText(plugin.status.replace(/^✅\s*/, ""));
-      sync_status.setText(this.engine.status);
+      const title = plugin.status.replace(/^✅\s*/, "");
+      connection_status.setText(title);
+      sync_status.setText(this.engine.status === title ? "" : this.engine.status);
       this.start_button?.setDisabled(this.engine.is_running());
     };
     plugin.on_status = update_status;
@@ -256,6 +280,15 @@ export class SyncIOSettingTab extends PluginSettingTab {
     this.engine.on_policy = () => this.refresh_settings();
     this.engine.on_info = () => this.refresh_settings();
     update_status();
+
+    return () => {
+      if (plugin.on_status === update_status) {
+        plugin.on_status = null;
+        this.engine.on_status = null;
+        this.engine.on_policy = null;
+        this.engine.on_info = null;
+      }
+    };
   }
 
 
@@ -353,6 +386,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
 
 
   hide(): void {
+    this.visible = false;
     this.transfer.close();
     this.start_button = null;
     this.connection.on_status = null;

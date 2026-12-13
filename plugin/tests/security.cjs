@@ -11,19 +11,27 @@ const esbuild = require("esbuild");
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "syncio-security-"));
 const modules = {};
 class TestFile {}
-for (const name of ["crypto", "setup_data", "network_policy", "text_patch", "block_transfer", "sync_policy", "server_data", "path_map", "vault_files", "connection"]) {
+for (const name of ["crypto", "setup_data", "network_policy", "text_patch", "block_transfer", "sync_policy", "server_data", "path_map", "vault_files", "connection", "settings_tab", "sync_engine"]) {
   const file = path.join(directory, name + ".cjs");
-  esbuild.buildSync({ entryPoints: [path.join(__dirname, "../src/", name + ".ts")], outfile: file, bundle: true, format: "cjs", platform: "node", external: ["obsidian"] });
+  esbuild.buildSync({ entryPoints: [path.join(__dirname, "../src/", name + ".ts")], outfile: file, bundle: true, format: "cjs", platform: "node", external: ["obsidian"], loader: { ".svg": "text" } });
   if (name === "vault_files") {
     const output = { exports: {} };
     vm.runInNewContext(fs.readFileSync(file, "utf8"), { module: output, require: () => ({ TFile: TestFile }) });
     modules[name] = output.exports;
-  } else if (name !== "connection") {
+  } else if (!["connection", "settings_tab", "sync_engine"].includes(name)) {
     modules[name] = require(file);
   }
 }
 after(() => fs.rmSync(directory, { recursive: true, force: true }));
 
+
+function load_with_obsidian(name, obsidian) {
+  const module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(directory, name + ".cjs"), "utf8"), {
+    module, require: () => obsidian, TextEncoder, TextDecoder, URL, Error,
+  });
+  return module.exports;
+}
 
 
 function connection_fixture(handler) {
@@ -140,6 +148,7 @@ test("connection starts blank and uses port 443 until the user supplies another 
   await client.load();
   assert.equal(client.server_ip, "");
   assert.equal(client.server_port, "");
+  assert.throws(() => client.base_url(), /Enter connection settings/);
   client.secret = "private-slot-secret";
   client.password = "private-server-password";
   await client.check_connection(true);
@@ -160,6 +169,92 @@ test("connection starts blank and uses port 443 until the user supplies another 
   await client.check_connection(true);
   assert.equal(fixture.calls.at(-1).url, "https://server.example:8443/session");
   client.stop();
+});
+
+
+test("first setup with no connection skips URL and local sync initialization", async () => {
+  const { SyncEngine } = load_with_obsidian("sync_engine", { Modal: class {} });
+  const { connection, calls } = connection_fixture(async () => { throw new Error("Unexpected request"); });
+  await connection.load();
+  const engine = new SyncEngine({ app: { vault: { adapter: {} } } }, connection);
+  await engine.resume();
+  assert.equal(engine.status, "Enter connection settings");
+  await engine.start(false, "");
+  assert.equal(engine.status, "Enter connection settings");
+  assert.deepEqual(calls, []);
+});
+
+
+test("a successful connection check clears an earlier setup failure", async () => {
+  const { SyncEngine } = load_with_obsidian("sync_engine", { Modal: class {} });
+  const { connection } = connection_fixture(async () => { throw new Error("Unexpected request"); });
+  const engine = new SyncEngine({ app: { vault: { adapter: {} } } }, connection);
+  engine.set_status("Unable to connect");
+  engine.prepare = async () => { engine.info = { initialized: false, encryption: false }; };
+  await engine.refresh_info();
+  assert.equal(engine.status, "Ready to start");
+});
+
+
+test("settings rerenders replace custom content even when Obsidian reuses the rows", () => {
+  class Element {
+    constructor(parent = null) {
+      this.parent = parent;
+      this.children = [];
+    }
+
+    createDiv() {
+      const child = new Element(this);
+      this.children.push(child);
+      return child;
+    }
+
+    remove() {
+      this.parent.children = this.parent.children.filter((child) => child !== this);
+    }
+
+    createEl() { return this.createDiv(); }
+    empty() { this.children = []; }
+    addClass() {}
+    setAttribute() {}
+    setText(value) { this.text = value; }
+    addEventListener() {}
+  }
+  const { SyncIOSettingTab } = load_with_obsidian("settings_tab", {
+    addIcon() {},
+    Modal: class {},
+    PluginSettingTab: class { containerEl = new Element(); },
+    TextComponent: class {
+      constructor(parent) { this.inputEl = parent.createDiv(); }
+      setValue() { return this; }
+      onChange() {}
+    },
+  });
+  const connection = { status: "Unable to connect", server_ip: "", server_port: "" };
+  const engine = { status: "Ready to set up", policy: {}, is_running: () => false };
+  const tab = new SyncIOSettingTab({ app: {}, manifest: { id: "syncio" }, register() {} }, connection, engine);
+  const row = () => ({ settingEl: new Element(), setClass() {} });
+  const status_row = row();
+  const address_row = row();
+  const definitions = tab.getSettingDefinitions();
+  const status_definition = definitions.find(({ name }) => name === "Connection status");
+  const address_definition = definitions.find(({ heading }) => heading === "Connection").items[0];
+  const old_status_cleanup = status_definition.render(status_row);
+  const old_address_cleanup = address_definition.render(address_row);
+  connection.status = "✅ Connected";
+  engine.status = "Ready to start";
+  status_definition.render(status_row);
+  address_definition.render(address_row);
+  old_status_cleanup();
+  old_address_cleanup();
+  assert.equal(status_row.settingEl.children.length, 1);
+  const [title, detail] = status_row.settingEl.children[0].children[0].children;
+  assert.equal(title.text, "Connected");
+  engine.status = "Sync started";
+  connection.on_status();
+  assert.equal(detail.text, "Sync started");
+  assert.equal(address_row.settingEl.children.length, 1);
+  assert.equal(address_row.settingEl.children[0].children[0].children.length, 2);
 });
 
 

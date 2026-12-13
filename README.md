@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/SyncIO-1.0.2-a777f2" alt="SyncIO 1.0.2">
+  <img src="https://img.shields.io/badge/SyncIO-1.0.3-a777f2" alt="SyncIO 1.0.3">
   <img src="https://img.shields.io/badge/Obsidian-1.11.4%2B-7c3aed" alt="Obsidian 1.11.4 or newer">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776ab" alt="Python 3.11 or newer">
   <img src="https://img.shields.io/badge/TypeScript-5.9.3-3178c6" alt="TypeScript 5.9.3">
@@ -37,9 +37,9 @@ Set up the server first. Then install the plugin on each device.
 
 ### 1. Install the server
 
-Use Python 3.11 or newer. Copy the `server-1.0.2` folder from the build to your server. If using a [GitHub release](https://github.com/Egor-Urban/SyncIO/releases), extract the server archive first. The folder contains `requirements.txt` and a `server` folder with the code.
+Use Python 3.11 or newer. Copy the `server-1.0.3` folder from the build to your server. If using a [GitHub release](https://github.com/Egor-Urban/SyncIO/releases), extract the server archive first. The folder contains `requirements.txt` and a `server` folder with the code.
 
-Open a terminal in `server-1.0.2` and run the following commands.
+Open a terminal in `server-1.0.3` and run the following commands.
 
 ```bash
 python3 -m venv .venv
@@ -74,7 +74,7 @@ Point the domain to your server and allow Caddy to receive traffic on ports 80 a
 
 This example is for Caddy and SyncIO on the same machine, without containers. With Docker, use the actual backend address and trust only the proxy's address. Do not expose port 8000 or the database to the internet.
 
-Start SyncIO from `server-1.0.2`.
+Start SyncIO from `server-1.0.3`.
 
 ```bash
 python server/main.py
@@ -94,7 +94,7 @@ For a manual install:
 
 1. Close Obsidian on the device.
 2. Open your vault folder and create `.obsidian/plugins/syncio/` if it does not exist.
-3. Copy `main.js`, `manifest.json`, and `styles.css` from `syncio-1.0.2` or the [GitHub release](https://github.com/Egor-Urban/SyncIO/releases) directly into the `syncio` folder.
+3. Copy `main.js`, `manifest.json`, and `styles.css` from `syncio-1.0.3` or the [GitHub release](https://github.com/Egor-Urban/SyncIO/releases) directly into the `syncio` folder.
 4. Open Obsidian. In **Settings > Community plugins**, turn off Restricted mode and enable **SyncIO**.
 5. Open **Settings > SyncIO**.
 
@@ -114,8 +114,8 @@ The script uses the version in the plugin manifest and creates:
 
 ```text
 build/
-  syncio-1.0.2/
-  server-1.0.2/
+  syncio-1.0.3/
+  server-1.0.3/
 ```
 
 The server build has no real configs, databases, logs, or caches. In the source checkout, install server dependencies with `python -m pip install -r server/requirements.txt` inside a Python virtual environment, then run `python server/main.py`.

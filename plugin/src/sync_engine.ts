@@ -139,8 +139,12 @@ export class SyncEngine {
     } finally {
       this.resuming = false;
     }
-    if (this.info?.encryption && !this.running && !this.key_dismissed) {
-      void this.resume();
+    if (!this.running) {
+      if (this.info?.encryption && !this.key_dismissed) {
+        void this.resume();
+      } else {
+        this.set_status("Ready to start");
+      }
     }
   }
 
@@ -148,6 +152,9 @@ export class SyncEngine {
   private async prepare(): Promise<void> {
     if (this.stopped) {
       throw new Error("Sync was closed");
+    }
+    if (!this.connection.has_settings()) {
+      throw new Error("Enter connection settings");
     }
     if (!this.connection.get_token()) {
       await this.connection.check_connection(true);
@@ -766,6 +773,7 @@ export class SyncEngine {
     this.policy = policy;
     await this.store.set("policy", policy);
     this.changed();
+    this.on_policy?.();
   }
 
 

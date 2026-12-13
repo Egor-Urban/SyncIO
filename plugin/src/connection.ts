@@ -127,8 +127,16 @@ export class Connection {
   }
 
 
+  has_settings(): boolean {
+    return !!(this.server_ip.trim() && this.secret && this.password);
+  }
+
+
   base_url(): string {
     let host = this.server_ip.trim();
+    if (!host) {
+      throw new Error("Enter connection settings");
+    }
     if (host.includes(":") && !host.startsWith("[")) {
       host = `[${host}]`;
     }
@@ -327,8 +335,7 @@ export class Connection {
       return;
     }
 
-    const host = this.server_ip.trim();
-    if (!host || !this.secret || !this.password) {
+    if (!this.has_settings()) {
       this.set_status("Enter connection settings");
 
       return;
@@ -339,6 +346,7 @@ export class Connection {
     const password = this.password;
     this.set_status("Checking...");
     try {
+      const host = this.server_ip.trim();
       const port_text = this.effective_port;
       const port = Number(port_text);
       if (!/^[a-zA-Z0-9.:[\]-]+$/.test(host) || !/^\d+$/.test(port_text) || port < 1 || port > 65535) {

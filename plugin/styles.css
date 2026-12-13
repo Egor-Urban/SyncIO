@@ -1,7 +1,20 @@
 /* ./plugin/styles.css */
 
 .syncio-settings {
-  --syncio-space: 12px;
+  --syncio-space: 14px;
+}
+
+.is-mobile .syncio-settings {
+  --syncio-space: 18px;
+}
+
+.syncio-settings .setting-group {
+  --setting-items-background: transparent;
+  --setting-items-border-width: 0px;
+  --setting-items-divider-width: 0px;
+  --setting-items-radius: 0px;
+  --setting-items-padding-x: 0px;
+  --setting-items-padding-y: 10px;
 }
 
 .syncio-settings .syncio-status {
@@ -36,6 +49,10 @@
   overflow-wrap: anywhere;
 }
 
+.syncio-settings .syncio-status-detail:empty {
+  display: none;
+}
+
 .syncio-settings .syncio-section {
   margin-top: 16px;
   padding: var(--syncio-space);
@@ -54,6 +71,11 @@
 
 .syncio-settings .syncio-section-title .setting-item-name {
   font-weight: var(--font-semibold);
+}
+
+.syncio-settings .syncio-section > .setting-item-heading:not(.syncio-section-title) {
+  margin-bottom: 8px;
+  padding-inline: 0;
 }
 
 .syncio-settings .setting-item {
@@ -111,7 +133,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) 88px;
   gap: 10px;
-  margin: 4px 0 8px;
+  margin: 4px 0 10px;
 }
 
 .syncio-settings .syncio-address label {
@@ -122,6 +144,7 @@
 
 .syncio-settings .syncio-address input {
   display: block;
+  box-sizing: border-box;
   width: 100%;
   min-width: 0;
   margin-top: 5px;
@@ -207,8 +230,13 @@
   cursor: pointer;
 }
 
+.syncio-settings .syncio-transfer[open] > summary {
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+}
+
 .syncio-settings .syncio-transfer-content {
-  padding: 0 12px 12px;
+  padding: 0 var(--syncio-space) var(--syncio-space);
   font-size: var(--font-ui-small);
 }
 

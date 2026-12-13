@@ -33,7 +33,7 @@ export class SetupTransfer {
   }
 
 
-  mount(container: HTMLElement, get_encryption: () => boolean, get_key: () => string): void {
+  mount(container: HTMLElement, get_encryption: () => boolean, get_key: () => string): () => void {
     this.clear_export();
     const details = container.createEl("details", { cls: "syncio-transfer" });
     details.createEl("summary", { text: "Transfer settings" });
@@ -48,12 +48,20 @@ export class SetupTransfer {
     }).addButton((button) => {
       button.setButtonText("Create link").onClick(() => this.show_export(get_encryption(), get_key()));
     });
-    this.output = content.createDiv({ cls: "syncio-transfer-output", attr: { "aria-live": "polite" } });
+    const output = content.createDiv({ cls: "syncio-transfer-output", attr: { "aria-live": "polite" } });
+    this.output = output;
     details.addEventListener("toggle", () => {
-      if (!details.open) {
+      if (!details.open && this.output === output) {
         this.clear_export();
       }
     });
+
+    return () => {
+      if (this.output === output) {
+        this.clear_export();
+        this.output = null;
+      }
+    };
   }
 
 
@@ -178,5 +186,6 @@ export class SetupTransfer {
     this.clear_export();
     this.modal?.close();
     this.modal = null;
+    this.output = null;
   }
 }
