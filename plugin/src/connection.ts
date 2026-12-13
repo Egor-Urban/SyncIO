@@ -16,6 +16,8 @@ export class Connection {
   private secret_id = "";
   private password_id = "";
   protocol = "http";
+  private protocol_address = "";
+  private secure_origin = "";
   private token = "";
   private expires_at = 0;
   private generation = 0;
@@ -38,6 +40,14 @@ export class Connection {
     this.protocol = saved?.protocol ?? "http";
     this.server_ip = saved?.server_ip ?? this.server_ip;
     this.server_port = saved?.server_port ?? this.server_port;
+    this.secure_origin = saved?.secure_origin ?? "";
+    if (!this.secure_origin && this.protocol === "https") {
+      try {
+        this.secure_origin = this.base_url();
+      } catch {
+        this.secure_origin = "";
+      }
+    }
     const secret = load_secret_ref(this.plugin.app, saved?.secret_id, "secret");
     const password = load_secret_ref(this.plugin.app, saved?.password_id, "password");
     this.secret_id = secret.id;
@@ -79,12 +89,13 @@ export class Connection {
     this.on_settings?.();
     this.token = "";
     this.expires_at = 0;
+    this.protocol_address = "";
     this.retry_at = Date.now() + 1000;
     this.set_status("Settings changed");
     try {
       this.plugin.app.secretStorage.setSecret(this.secret_id, this.secret);
       this.plugin.app.secretStorage.setSecret(this.password_id, this.password);
-      const settings = { protocol: this.protocol, server_ip: this.server_ip, server_port: this.server_port, secret_id: this.secret_id, password_id: this.password_id };
+      const settings = { protocol: this.protocol, secure_origin: this.secure_origin, server_ip: this.server_ip, server_port: this.server_port, secret_id: this.secret_id, password_id: this.password_id };
       await this.save_local(settings);
     } catch {
       this.set_status("Unable to save settings");
@@ -102,11 +113,11 @@ export class Connection {
   }
 
 
-  async send(options: Parameters<typeof requestUrl>[0]): Promise<RequestUrlResponse> {
+  async send(options: Parameters<typeof requestUrl>[0], timeout_ms = 30000): Promise<RequestUrlResponse> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Server did not answer")), 30000);
+        timer = setTimeout(() => reject(new Error("Server did not answer")), timeout_ms);
       });
 
       return await Promise.race([requestUrl(options), timeout]);
@@ -168,6 +179,41 @@ export class Connection {
   }
 
 
+  private async select_protocol(address: string, generation: number): Promise<string> {
+    const secure_origin = new URL("https://" + address).origin;
+    if (this.protocol_address === secure_origin) {
+      return this.base_url();
+    }
+
+    let protocol = "https";
+    if (this.secure_origin !== secure_origin) {
+      try {
+        await this.send({ url: secure_origin + "/session", method: "GET", throw: false }, 4000);
+      } catch {
+        protocol = "http";
+      }
+    }
+    if (generation !== this.generation || this.stopped) {
+      throw new Error("Connection settings changed");
+    }
+
+    if (this.protocol !== protocol && this.token) {
+      this.on_settings?.();
+    }
+    this.protocol = protocol;
+    this.protocol_address = secure_origin;
+    if (protocol === "https") {
+      this.secure_origin = secure_origin;
+    }
+    await this.save_local({ protocol, secure_origin: this.secure_origin });
+    if (generation !== this.generation || this.stopped) {
+      throw new Error("Connection settings changed");
+    }
+
+    return this.base_url();
+  }
+
+
   async check_connection(force = false): Promise<void> {
     if (this.active_check && this.active_generation === this.generation) {
       return this.active_check;
@@ -214,7 +260,7 @@ export class Connection {
         address = `[${host}]`;
       }
 
-      const base_url = new URL(`${this.protocol}://${address}:${port}`).origin;
+      const base_url = await this.select_protocol(`${address}:${port}`, generation);
       let token = this.token;
       let expires_at = this.expires_at;
       let session = null;
@@ -255,6 +301,7 @@ export class Connection {
       }
     } catch {
       if (generation === this.generation && !this.stopped) {
+        this.protocol_address = "";
         this.retry_at = Date.now() + 10000;
         this.set_status("Unable to connect. Retrying...");
       }

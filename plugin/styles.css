@@ -1,0 +1,179 @@
+/* ./plugin/styles.css */
+
+.syncio-settings {
+  --syncio-space: 12px;
+}
+
+.syncio-settings .syncio-status {
+  padding: 10px 12px;
+  border: 1px solid rgba(var(--color-yellow-rgb), 0.4);
+  border-left: 3px solid var(--color-yellow);
+  border-radius: var(--radius-m);
+  background: rgba(var(--color-yellow-rgb), 0.1);
+}
+
+.syncio-settings .syncio-status[data-state="connected"] {
+  border-color: rgba(var(--color-green-rgb), 0.4);
+  border-left-color: var(--color-green);
+  background: rgba(var(--color-green-rgb), 0.1);
+}
+
+.syncio-settings .syncio-status[data-state="error"] {
+  border-color: rgba(var(--color-red-rgb), 0.4);
+  border-left-color: var(--color-red);
+  background: rgba(var(--color-red-rgb), 0.1);
+}
+
+.syncio-settings .syncio-status-title {
+  font-size: var(--font-ui-small);
+  font-weight: var(--font-semibold);
+}
+
+.syncio-settings .syncio-status-detail {
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  overflow-wrap: anywhere;
+}
+
+.syncio-settings .syncio-section {
+  margin-top: 16px;
+  padding: var(--syncio-space);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+}
+
+.syncio-settings .syncio-section > h3.syncio-section-title {
+  margin: calc(-1 * var(--syncio-space)) calc(-1 * var(--syncio-space)) 8px;
+  padding: 9px var(--syncio-space);
+  border-bottom: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m) var(--radius-m) 0 0;
+  background: var(--background-modifier-hover);
+  font-size: var(--font-ui-small);
+  text-indent: 0;
+}
+
+.syncio-settings .setting-item {
+  gap: 12px;
+  padding: 8px 0;
+  flex-direction: row;
+  align-items: center;
+  background: transparent;
+}
+
+.syncio-settings .setting-item-info {
+  margin-inline-end: 0;
+}
+
+.syncio-settings .setting-item-name {
+  font-size: var(--font-ui-small);
+}
+
+.syncio-settings .setting-item-description {
+  margin-top: 3px;
+  font-size: var(--font-ui-smaller);
+}
+
+.syncio-settings .setting-item-control {
+  min-width: 0;
+  padding: 0;
+}
+
+.syncio-settings .setting-item-control input {
+  width: 100%;
+  min-width: 0;
+}
+
+.syncio-settings .setting-item-control:has(input) {
+  flex: 1 1 60%;
+}
+
+.syncio-settings .setting-item.syncio-credential {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+}
+
+.syncio-settings .syncio-address {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 88px;
+  gap: 10px;
+  margin: 4px 0 8px;
+}
+
+.syncio-settings .syncio-address label {
+  display: block;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}
+
+.syncio-settings .syncio-address input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin-top: 5px;
+}
+
+.syncio-settings .syncio-choices:not(:empty) {
+  margin-inline-start: 10px;
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--background-modifier-border);
+}
+
+.syncio-settings .syncio-actions {
+  justify-content: flex-end;
+  border: 0;
+}
+
+.syncio-settings .syncio-actions .setting-item-info {
+  display: none;
+}
+
+.syncio-settings .syncio-actions .setting-item-control {
+  flex: 0 0 auto;
+  width: auto;
+  margin-inline-start: auto;
+}
+
+.is-phone .modal .syncio-settings .setting-item {
+  flex-direction: row;
+  align-items: center;
+}
+
+.is-phone .modal .syncio-settings .setting-item .setting-item-control {
+  width: auto;
+}
+
+.is-phone .modal .syncio-settings .syncio-actions .setting-item-control button {
+  width: auto;
+}
+
+.is-phone .syncio-settings .setting-item.syncio-credential {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.syncio-settings .syncio-warning {
+  margin-top: 16px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+}
+
+@media (max-width: 480px) {
+  .syncio-settings .setting-item {
+    flex-wrap: nowrap;
+    align-items: center;
+  }
+
+  .syncio-settings .setting-item-control {
+    flex-shrink: 0;
+  }
+
+  .syncio-settings .setting-item-info {
+    min-width: 0;
+  }
+
+  .syncio-settings .setting-item-control:has(input) {
+    flex-basis: 55%;
+  }
+}

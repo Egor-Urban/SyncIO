@@ -1,7 +1,7 @@
 // ./plugin/src/main.ts
 
 /*
- * Version: 0.2.2
+ * Version: 0.2.5
  * Project: SyncIO
  * License: MIT
  * Developer: Egor Urban
