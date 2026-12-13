@@ -58,10 +58,10 @@ export class Updater {
 
         return;
       }
-      for (const name of ["main.js", "manifest.json", "styles.css"]) {
+      for (const name of ["main.js", "manifest.json", "styles.css", "LICENSE"]) {
         if (typeof files[name] === "string") {
           await adapter.write(directory + "/" + name, files[name]!);
-        } else if (await adapter.exists(directory + "/" + name)) {
+        } else if (name !== "LICENSE" && files[name] === null && await adapter.exists(directory + "/" + name)) {
           await adapter.remove(directory + "/" + name);
         }
       }
@@ -100,12 +100,12 @@ export class Updater {
     const adapter = this.plugin.app.vault.adapter;
     const directory = this.plugin.manifest.dir;
     const backup: Record<string, string | null> = {};
-    for (const name of ["main.js", "manifest.json", "styles.css"]) {
+    for (const name of ["main.js", "manifest.json", "styles.css", "LICENSE"]) {
       backup[name] = await adapter.exists(directory + "/" + name) ? await adapter.read(directory + "/" + name) : null;
     }
     await adapter.write(directory + "/update_backup.json", JSON.stringify(backup));
     try {
-      for (const name of ["main.js", "styles.css", "manifest.json"]) {
+      for (const name of ["main.js", "styles.css", "LICENSE", "manifest.json"]) {
         if (typeof files[name] === "string") {
           await adapter.write(directory + "/" + name, files[name]);
         } else if (name === "styles.css" && await adapter.exists(directory + "/" + name)) {

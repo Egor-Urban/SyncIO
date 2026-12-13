@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import threading
 from pathlib import Path
+from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
@@ -16,7 +18,25 @@ from server.core.history import snapshot, existing_chunks
 from server.core.storage import put_chunk, read_chunk, changes, get_settings, put_batch, put_object, read_object, save_settings
 
 router = APIRouter()
+socket_lock = threading.Lock()
+socket_peers = {}
 
+
+
+@asynccontextmanager
+async def socket_limit(peer):
+    with socket_lock:
+        allowed = sum(socket_peers.values()) < 64 and socket_peers.get(peer, 0) < 16
+        if allowed:
+            socket_peers[peer] = socket_peers.get(peer, 0) + 1
+    try:
+        yield allowed
+    finally:
+        if allowed:
+            with socket_lock:
+                socket_peers[peer] -= 1
+                if not socket_peers[peer]:
+                    del socket_peers[peer]
 
 
 class SettingsRequest(BaseModel):
@@ -32,8 +52,8 @@ class ObjectRequest(BaseModel):
     revision: str
     base: str | None = None
     mode: Literal["snapshot", "patch", "delete"]
-    header: str = Field(max_length=1024 * 1024)
-    body: str = Field(max_length=32 * 1024 * 1024)
+    header: str = Field(max_length=65536)
+    body: str = Field(max_length=8 * 1024 * 1024)
     chunks: list[str] | None = Field(default=None, max_length=8192)
 
 
@@ -94,6 +114,18 @@ def upload_object(body: ObjectRequest, slot=Depends(require_slot)):
 
 @router.websocket("/events")
 async def events(websocket: WebSocket):
+    peer = websocket.client.host if websocket.client else "unknown"
+    async with socket_limit(peer) as allowed:
+        if not allowed:
+            await websocket.close(code=1008)
+
+            return
+
+        await stream_events(websocket)
+
+
+
+async def stream_events(websocket):
     await websocket.accept()
     slot = None
     try:

@@ -71,6 +71,12 @@ export class KeyModal extends Modal {
     }
 
     this.busy = true;
+    if (this.confirm && this.key.length < 16) {
+      this.busy = false;
+      this.message?.setText("Use an encryption key with at least 16 characters.");
+
+      return;
+    }
     this.button?.setDisabled(true);
     const key = this.key;
     try {

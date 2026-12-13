@@ -37,23 +37,46 @@ export function make_patch(base: string, result: string): LineEdit[] {
     }
   }
 
+  if (edits.length > 10000) {
+    return [{ at: 0, remove: base_lines.length, insert: result_lines }];
+  }
+
   return edits;
 }
 
 
 export function apply_patch(base: string, edits: LineEdit[]): string {
-  let lines = base.split("\n");
-  let end = lines.length + 1;
-  for (const edit of [...edits].reverse()) {
-    if (!Number.isInteger(edit.at) || !Number.isInteger(edit.remove) || edit.at < 0 || edit.remove < 0 || edit.at + edit.remove > lines.length || edit.at + edit.remove > end || !Array.isArray(edit.insert)) {
+  if (!Array.isArray(edits) || edits.length > 10000) {
+    throw new Error("Invalid patch");
+  }
+  const lines = base.split("\n");
+  const result: string[] = [];
+  let position = 0;
+  let size = 0;
+  const append = (line: string) => {
+    size += line.length + 1;
+    if (size > 8 * 1024 * 1024) {
+      throw new Error("Patch result is too large");
+    }
+    result.push(line);
+  };
+  for (const edit of edits) {
+    if (!edit || !Number.isInteger(edit.at) || !Number.isInteger(edit.remove) || edit.at < position || edit.remove < 0 || edit.at + edit.remove > lines.length || !Array.isArray(edit.insert) || !edit.insert.every((line) => typeof line === "string")) {
       throw new Error("Invalid patch");
     }
-
-    lines = lines.slice(0, edit.at).concat(edit.insert, lines.slice(edit.at + edit.remove));
-    end = edit.at;
+    while (position < edit.at) {
+      append(lines[position++]);
+    }
+    for (const line of edit.insert) {
+      append(line);
+    }
+    position = edit.at + edit.remove;
+  }
+  while (position < lines.length) {
+    append(lines[position++]);
   }
 
-  return lines.join("\n");
+  return result.join("\n");
 }
 
 

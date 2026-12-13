@@ -8,15 +8,18 @@ import shutil
 import sqlite3
 import time
 import threading
+import re
 from pathlib import Path
 
 from server.config import load_config
 from server.core.database import PostgresConnection
 from server.core.events import publish
 from server.core.audit import record_event
+from server.core.security import check_session, private_directory
 
 DB_PATH = Path(__file__).resolve().parents[1] / "data" / "auth.sqlite3"
 TOKEN_SECONDS = 3600
+PASSWORD_COST = 131072
 SCHEMA_READY = set()
 SCHEMA_LOCK = threading.Lock()
 
@@ -27,8 +30,11 @@ def connect_db():
     if database_url:
         connection = PostgresConnection(database_url)
     else:
-        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        private_directory(DB_PATH.parent)
+        if DB_PATH.is_symlink():
+            raise ValueError("Database file must not be a link")
         connection = sqlite3.connect(DB_PATH, factory=StoreConnection)
+        DB_PATH.chmod(0o600)
         connection.row_factory = sqlite3.Row
     connection.schema_key = database_url or str(DB_PATH)
     with SCHEMA_LOCK:
@@ -57,6 +63,14 @@ def connect_db():
                 if column not in columns:
                     connection.execute(f"ALTER TABLE slots ADD COLUMN {column} TEXT")
         connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS slot_login ON slots(login_hash)")
+        if database_url:
+            connection.execute("ALTER TABLE slots ADD COLUMN IF NOT EXISTS password_cost INTEGER NOT NULL DEFAULT 16384")
+        else:
+            columns = [row["name"] for row in connection.execute("PRAGMA table_info(slots)")]
+            if "password_cost" not in columns:
+                connection.execute("ALTER TABLE slots ADD COLUMN password_cost INTEGER NOT NULL DEFAULT 16384")
+        connection.execute("CREATE TABLE IF NOT EXISTS setup_transfers (id TEXT PRIMARY KEY, slot TEXT NOT NULL, code_hash TEXT NOT NULL, share TEXT NOT NULL, expires BIGINT NOT NULL, attempts INTEGER NOT NULL)")
+        connection.execute("CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires)")
         connection.commit()
         SCHEMA_READY.add(connection.schema_key)
 
@@ -69,8 +83,8 @@ def hash_secret(value):
 
 
 
-def hash_password(password, salt):
-    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
+def hash_password(password, salt, cost=PASSWORD_COST):
+    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=cost, r=8, p=1, maxmem=256 * 1024 * 1024).hex()
 
 
 
@@ -79,7 +93,7 @@ def create_slot(password):
     salt = secrets.token_hex(16)
     password_hash = hash_password(password, salt)
     with connect_db() as connection:
-        connection.execute("INSERT INTO slots (secret_hash, salt, password_hash) VALUES (?, ?, ?)", (hash_secret(secret), salt, password_hash))
+        connection.execute("INSERT INTO slots (secret_hash, salt, password_hash, password_cost) VALUES (?, ?, ?, ?)", (hash_secret(secret), salt, password_hash, PASSWORD_COST))
 
     record_event(hash_secret(secret), "Slot created")
 
@@ -93,9 +107,15 @@ def login(secret, password):
         slot = connection.execute("SELECT * FROM slots WHERE login_hash = ? OR (login_hash IS NULL AND secret_hash = ?)", (secret_hash, secret_hash)).fetchone()
         salt = slot["salt"] if slot else "00" * 16
         expected_hash = slot["password_hash"] if slot else "00" * 64
-        valid = hmac.compare_digest(hash_password(password, salt), expected_hash)
+        cost = slot["password_cost"] if slot else PASSWORD_COST
+        if cost not in (16384, PASSWORD_COST):
+            return None
+
+        valid = hmac.compare_digest(hash_password(password, salt, cost), expected_hash)
         if not valid or slot is None:
             return None
+
+        upgraded = hash_password(password, salt) if cost != PASSWORD_COST else expected_hash
 
         connection.execute("BEGIN IMMEDIATE")
         slot_id = slot["secret_hash"]
@@ -103,6 +123,8 @@ def login(secret, password):
         current = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (slot_id,)).fetchone()
         if current is None or (current["login_hash"] or slot_id) != secret_hash or current["salt"] != salt or current["password_hash"] != expected_hash:
             return None
+        if cost != PASSWORD_COST:
+            connection.execute("UPDATE slots SET password_hash = ?, password_cost = ? WHERE secret_hash = ?", (upgraded, PASSWORD_COST, slot_id))
 
         token = secrets.token_urlsafe(32)
         expires = int(time.time()) + TOKEN_SECONDS
@@ -116,6 +138,9 @@ def login(secret, password):
 
 
 def get_slot(token):
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", token):
+        return None
+
     with connect_db() as connection:
         slot = connection.execute("SELECT slots.* FROM slots JOIN sessions USING (secret_hash) WHERE token_hash = ? AND expires > ?", (hash_secret(token), int(time.time()))).fetchone()
 
@@ -128,10 +153,16 @@ def initialize_slot(secret_hash, vault_name, encryption, crypto=None, settings=N
 
     from server.core.storage import open_store
 
+    if not isinstance(vault_name, str) or vault_name.lower() in (".", "..", ".chunks") or not vault_name.strip() or vault_name.rstrip(" .") != vault_name or len(vault_name.encode("utf-8")) > 255 or any(ord(char) < 32 or char in "/\\:<>\"|?*" for char in vault_name):
+        raise HTTPException(400, "Invalid vault name")
+    if settings is not None and len(json.dumps(settings)) > 512 * 1024:
+        raise HTTPException(413, "Sync settings are too large")
+
     with open_store() as connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.lock_slot(secret_hash)
         slot = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (secret_hash,)).fetchone()
+        check_session(connection, secret_hash)
         if slot is None:
             raise HTTPException(404, "Unable to connect")
 
@@ -165,8 +196,9 @@ def change_password(secret_hash, password):
     password_hash = hash_password(password, salt)
     with connect_db() as connection:
         connection.lock_slot(secret_hash)
-        result = connection.execute("UPDATE slots SET salt = ?, password_hash = ? WHERE secret_hash = ?", (salt, password_hash, secret_hash))
+        result = connection.execute("UPDATE slots SET salt = ?, password_hash = ?, password_cost = ? WHERE secret_hash = ?", (salt, password_hash, PASSWORD_COST, secret_hash))
         connection.execute("DELETE FROM sessions WHERE secret_hash = ?", (secret_hash,))
+        connection.execute("DELETE FROM setup_transfers WHERE slot = ?", (secret_hash,))
         connection.notify_slot(secret_hash)
 
     publish(secret_hash)
@@ -190,6 +222,7 @@ def change_secret(secret_hash, current_secret):
         context = slot["data_context"] or current_secret
         connection.execute("UPDATE slots SET login_hash = ?, data_context = ? WHERE secret_hash = ?", (hash_secret(new_secret), context, secret_hash))
         connection.execute("DELETE FROM sessions WHERE secret_hash = ?", (secret_hash,))
+        connection.execute("DELETE FROM setup_transfers WHERE slot = ?", (secret_hash,))
         connection.notify_slot(secret_hash)
 
     publish(secret_hash)
@@ -205,9 +238,10 @@ def delete_slot(secret_hash):
         connection.execute("BEGIN IMMEDIATE")
         connection.lock_slot(secret_hash)
         connection.execute("DELETE FROM sessions WHERE secret_hash = ?", (secret_hash,))
+        connection.execute("DELETE FROM setup_transfers WHERE slot = ?", (secret_hash,))
         result = connection.execute("DELETE FROM slots WHERE secret_hash = ?", (secret_hash,))
-        for table, column in [("objects", "slot"), ("heads", "slot"), ("vault_settings", "slot"), ("chunks", "slot"), ("sync_meta", "slot")]:
-            connection.execute(f"DELETE FROM {table} WHERE {column} = ?", (secret_hash,))
+        for query in ("DELETE FROM objects WHERE slot = ?", "DELETE FROM heads WHERE slot = ?", "DELETE FROM vault_settings WHERE slot = ?", "DELETE FROM chunks WHERE slot = ?", "DELETE FROM sync_meta WHERE slot = ?", "DELETE FROM slot_usage WHERE slot = ?"):
+            connection.execute(query, (secret_hash,))
         connection.notify_slot(secret_hash)
 
     publish(secret_hash)

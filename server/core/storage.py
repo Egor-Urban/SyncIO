@@ -16,6 +16,8 @@ from fastapi import HTTPException
 from server.core.auth import connect_db
 from server.core.events import publish
 from server.core.audit import record_event, record_files
+from server.core.security import check_session, checked_path, private_directory
+from server.core.quota import refresh_usage, reserve_usage
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "vaults"
 SCHEMA_READY = set()
@@ -42,6 +44,17 @@ def open_store():
                     connection.execute(f"ALTER TABLE objects ADD COLUMN {name} {kind}")
         connection.execute("CREATE TABLE IF NOT EXISTS sync_meta (slot TEXT PRIMARY KEY, floor BIGINT NOT NULL DEFAULT 0)")
         connection.execute("CREATE TABLE IF NOT EXISTS chunks (slot TEXT NOT NULL, id TEXT NOT NULL, created BIGINT NOT NULL, PRIMARY KEY(slot, id))")
+        connection.execute("CREATE TABLE IF NOT EXISTS slot_usage (slot TEXT PRIMARY KEY, bytes BIGINT NOT NULL, objects_count BIGINT NOT NULL DEFAULT 0)")
+        if hasattr(connection, "connection"):
+            column = connection.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'slot_usage' AND column_name = 'objects_count'").fetchone()
+            connection.execute("ALTER TABLE slot_usage ADD COLUMN IF NOT EXISTS objects_count BIGINT NOT NULL DEFAULT 0")
+            if not column:
+                connection.execute("UPDATE slot_usage SET objects_count = (SELECT count(*) FROM objects WHERE objects.slot = slot_usage.slot)")
+        else:
+            columns = [row["name"] for row in connection.execute("PRAGMA table_info(slot_usage)")]
+            if "objects_count" not in columns:
+                connection.execute("ALTER TABLE slot_usage ADD COLUMN objects_count BIGINT NOT NULL DEFAULT 0")
+                connection.execute("UPDATE slot_usage SET objects_count = (SELECT count(*) FROM objects WHERE objects.slot = slot_usage.slot)")
         connection.commit()
         SCHEMA_READY.add(connection.schema_key)
 
@@ -58,6 +71,8 @@ def get_settings(slot):
 
 
 def save_settings(slot, expected, data, epoch=0):
+    if len(json.dumps(data)) > 512 * 1024:
+        raise HTTPException(413, "Sync settings are too large")
     with open_store() as connection:
         connection.execute("BEGIN IMMEDIATE")
         connection.lock_slot(slot)
@@ -77,11 +92,11 @@ def save_settings(slot, expected, data, epoch=0):
 
 
 def check_path(path):
-    if len(path) > 2048:
+    if len(path) > 2048 or len(path.split("/")) > 64:
         raise HTTPException(400, "Invalid path")
 
     for part in path.split("/"):
-        if part in ("", ".", ".."):
+        if part in ("", ".", "..") or part.rstrip(" .") != part or len(part.encode("utf-8")) > 255:
             raise HTTPException(400, "Invalid path")
 
         for char in part:
@@ -89,7 +104,7 @@ def check_path(path):
                 raise HTTPException(400, "Invalid path")
 
 
-def put_object(slot, vault_name, body, transaction=None, actions=None):
+def put_object(slot, vault_name, body, transaction=None, actions=None, written=None):
     path = body["path"]
     revision = body["revision"]
     check_path(path)
@@ -97,7 +112,7 @@ def put_object(slot, vault_name, body, transaction=None, actions=None):
         raise HTTPException(400, "Invalid revision")
 
     data = json.dumps(body, separators=(",", ":"), sort_keys=True)
-    if len(data) > 32 * 1024 * 1024:
+    if len(data) > 9 * 1024 * 1024:
         raise HTTPException(413, "File is too large")
 
     with (nullcontext(transaction) if transaction else open_store()) as connection:
@@ -132,14 +147,23 @@ def put_object(slot, vault_name, body, transaction=None, actions=None):
                     raise HTTPException(424, "Upload the missing blocks again")
 
         root = DATA_DIR / slot / vault_name
-        target = root / path / (revision + ".crypt")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as handle:
-            temp_path = handle.name
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, target)
+        target = checked_path(DATA_DIR, root / path / (revision + ".crypt"))
+        reserve_usage(connection, slot, DATA_DIR / slot, 2 * len(data.encode("utf-8")), objects=1)
+        private_directory(DATA_DIR)
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as handle:
+                temp_path = handle.name
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, target)
+        finally:
+            if temp_path:
+                Path(temp_path).unlink(missing_ok=True)
+        if written is not None:
+            written.append((target, revision))
         connection.execute("INSERT INTO objects (slot, path, revision, base, data, created, mode, refs) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (slot, path, revision, body["base"], data, int(time.time()), body["mode"], json.dumps(refs) if refs is not None else None))
         connection.execute("INSERT INTO heads VALUES (?, ?, ?) ON CONFLICT(slot, path) DO UPDATE SET revision = excluded.revision", (slot, path, revision))
         connection.notify_slot(slot)
@@ -188,12 +212,30 @@ def changes(slot, after):
 
 def put_batch(slot, vault_name, objects):
     actions = []
-    with open_store() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.lock_slot(slot)
-        results = []
-        for body in objects:
-            results.append(put_object(slot, vault_name, body, connection, actions))
+    written = []
+    try:
+        with open_store() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.lock_slot(slot)
+            results = []
+            for body in objects:
+                results.append(put_object(slot, vault_name, body, connection, actions, written))
+    except Exception:
+        with open_store() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.lock_slot(slot)
+            for path, revision in written:
+                if not connection.execute("SELECT 1 FROM objects WHERE slot = ? AND revision = ?", (slot, revision)).fetchone():
+                    checked_path(DATA_DIR, path).unlink(missing_ok=True)
+                    parent = path.parent
+                    root = DATA_DIR / slot
+                    while parent != root and parent.is_relative_to(root):
+                        try:
+                            parent.rmdir()
+                        except OSError:
+                            break
+                        parent = parent.parent
+        raise
 
     publish(slot)
     record_files(slot, actions)
@@ -218,20 +260,33 @@ def put_chunk(slot, chunk_id, data, epoch=0):
         connection.lock_slot(slot)
         check_epoch(connection, slot, epoch)
         path = chunk_path(slot, chunk_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-            temp_path = handle.name
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, path)
+        checked_path(DATA_DIR, path)
+        if path.is_file() and connection.execute("SELECT 1 FROM chunks WHERE slot = ? AND id = ?", (slot, chunk_id)).fetchone():
+            connection.execute("UPDATE chunks SET created = ? WHERE slot = ? AND id = ?", (int(time.time()), slot, chunk_id))
+
+            return {"id": chunk_id}
+
+        reserve_usage(connection, slot, DATA_DIR / slot, len(data.encode("utf-8")))
+        private_directory(DATA_DIR)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+                temp_path = handle.name
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, path)
+        finally:
+            if temp_path:
+                Path(temp_path).unlink(missing_ok=True)
         connection.execute("INSERT INTO chunks VALUES (?, ?, ?) ON CONFLICT(slot, id) DO UPDATE SET created = excluded.created", (slot, chunk_id, int(time.time())))
 
     return {"id": chunk_id}
 
 
 def read_chunk(slot, chunk_id):
-    path = chunk_path(slot, chunk_id)
+    path = checked_path(DATA_DIR, chunk_path(slot, chunk_id))
     if not path.is_file():
         raise HTTPException(404, "Unable to connect")
 
@@ -240,6 +295,7 @@ def read_chunk(slot, chunk_id):
 
 
 def check_epoch(connection, slot, epoch):
+    check_session(connection, slot)
     row = connection.execute("SELECT epoch FROM slots WHERE secret_hash = ?", (slot,)).fetchone()
     if row is None:
         raise HTTPException(404, "Unable to connect")
@@ -252,6 +308,7 @@ def enable_encryption(slot, expected_epoch, crypto, settings, expected_revision)
         connection.execute("BEGIN IMMEDIATE")
         connection.lock_slot(slot)
         row = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (slot,)).fetchone()
+        check_session(connection, slot)
         if row is None:
             raise HTTPException(404, "Unable to connect")
         if row["encryption"]:
@@ -280,6 +337,8 @@ def enable_encryption(slot, expected_epoch, crypto, settings, expected_revision)
         connection.execute("DELETE FROM objects WHERE slot = ?", (slot,))
         connection.execute("DELETE FROM chunks WHERE slot = ?", (slot,))
         connection.execute("DELETE FROM sync_meta WHERE slot = ?", (slot,))
+        connection.execute("DELETE FROM slot_usage WHERE slot = ?", (slot,))
+        connection.execute("DELETE FROM setup_transfers WHERE slot = ?", (slot,))
         connection.execute("INSERT INTO vault_settings VALUES (?, ?, ?) ON CONFLICT(slot) DO UPDATE SET revision = excluded.revision, data = excluded.data", (slot, revision, json.dumps(settings)))
         connection.execute("UPDATE slots SET encryption = 1, crypto = ?, epoch = epoch + 1 WHERE secret_hash = ?", (json.dumps(crypto), slot))
         result = connection.execute("SELECT * FROM slots WHERE secret_hash = ?", (slot,)).fetchone()

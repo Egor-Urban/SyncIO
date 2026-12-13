@@ -1,11 +1,11 @@
 {
   "name": "syncio",
-  "version": "0.2.8",
+  "version": "1.0.0",
   "private": true,
-  "license": "MIT",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "build": "tsc --noEmit && node esbuild.config.mjs production"
+    "build": "tsc --noEmit && node esbuild.config.mjs production",
+    "test": "node --test tests/security.cjs"
   },
   "devDependencies": {
     "esbuild": "0.25.12",

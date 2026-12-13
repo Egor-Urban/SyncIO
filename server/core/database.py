@@ -37,7 +37,8 @@ class PostgresConnection:
         import psycopg
         from psycopg.rows import dict_row
 
-        self.connection = psycopg.connect(url, autocommit=True, row_factory=dict_row)
+        options = "-c statement_timeout=30000 -c lock_timeout=10000 -c idle_in_transaction_session_timeout=60000"
+        self.connection = psycopg.connect(url, autocommit=True, row_factory=dict_row, connect_timeout=5, options=options)
         self.transaction = None
 
 

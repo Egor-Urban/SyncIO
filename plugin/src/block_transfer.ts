@@ -3,7 +3,7 @@
 import { Connection } from "./connection";
 import { from_base64, hash_bytes, to_base64, VaultCrypto } from "./crypto";
 import { LocalStore } from "./local_store";
-import { BlockInfo } from "./sync_types";
+import { BlockInfo, MAX_FILE_SIZE } from "./sync_types";
 
 const MIN_BLOCK = 256 * 1024;
 const MAX_BLOCK = 2 * 1024 * 1024;
@@ -119,7 +119,7 @@ export class BlockTransfer {
 
 
   async download(blocks: BlockInfo[], size: number): Promise<Uint8Array<ArrayBuffer>> {
-    if (!Number.isSafeInteger(size) || size < 0 || !Array.isArray(blocks) || blocks.length > 8192) {
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FILE_SIZE || !Array.isArray(blocks) || blocks.length > 8192) {
       throw new Error("Invalid block list");
     }
     let total = 0;

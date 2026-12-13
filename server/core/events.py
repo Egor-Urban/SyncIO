@@ -56,6 +56,6 @@ def listen_postgres(stop):
                         publish(message.payload)
                         if stop.is_set():
                             break
-        except Exception:
-            log.exception("Change listener lost its connection")
+        except Exception as error:
+            log.error("Change listener lost its connection (%s)", type(error).__name__)
             stop.wait(5)

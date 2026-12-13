@@ -34,11 +34,11 @@ export class SetupTransfer {
     const details = container.createEl("details", { cls: "syncio-transfer" });
     details.createEl("summary", { text: "Transfer settings" });
     const content = details.createDiv({ cls: "syncio-transfer-content" });
-    content.createEl("p", { text: "Copy the encrypted link to your other device, then enter the code there. Send the link and code separately. Anyone with both can use your settings." });
+    content.createEl("p", { text: "Copy the encrypted link to your other device, then enter the code there. One use, 5 minutes, 5 code attempts. Only a random key share is kept on the server. Send the link and code separately." });
     new Setting(content).setClass("syncio-actions").addButton((button) => {
       button.setButtonText("Import").onClick(() => {
         this.modal?.close();
-        this.modal = new SetupModal(this.plugin.app, (data) => this.import_settings(data));
+        this.modal = new SetupModal(this.plugin.app, (data) => this.import_settings(data), (server, id, proof) => this.redeem(server, id, proof));
         this.modal.open();
       });
     }).addButton((button) => {
@@ -85,8 +85,12 @@ export class SetupTransfer {
       if (encrypted && response.json.initialized) {
         await new VaultCrypto().verify(encryption_key, response.json.crypto);
       }
-      const data: SetupData = { v: 1, server: connection.base_url(), secret: connection.secret, password: connection.password, key: encrypted ? encryption_key : "", vault_name: name, encryption: encrypted, policy: this.engine.policy, expires: Date.now() + 5 * 60 * 1000 };
+      const data: SetupData = { v: 1, server: connection.base_url(), secret: connection.secret, data_context: connection.get_data_context(), password: connection.password, key: encrypted ? encryption_key : "", vault_name: name, encryption: encrypted, policy: this.engine.policy, expires: Date.now() + 5 * 60 * 1000 };
       const setup = await encode_setup(data);
+      const uploaded = await connection.request("POST", "/transfers", setup.grant);
+      if (uploaded.status !== 200) {
+        throw new Error("Update the server before creating a setup link.");
+      }
       if (view !== this.view || !output.isConnected || version !== connection.get_version()) {
         return;
       }
@@ -125,7 +129,7 @@ export class SetupTransfer {
       throw new Error("Open or create the vault named " + data.vault_name + ", then import again.");
     }
     await this.engine.change_setup(async () => {
-      await this.connection.use_settings(data.server, data.secret, data.password);
+      await this.connection.use_settings(data.server, data.secret, data.password, data.data_context ?? data.secret, data.encryption);
       await this.connection.save_local({ draft_policy: data.policy });
       this.engine.policy = data.policy;
       await this.connection.check_connection(true);
@@ -142,6 +146,17 @@ export class SetupTransfer {
       throw new Error(this.engine.status);
     }
     new Notice("Settings imported. Sync is on.");
+  }
+
+
+  private async redeem(server: string, id: string, proof: string): Promise<string> {
+    const body = JSON.stringify({ id, proof });
+    const response = await this.connection.send({ url: server + "/transfers/redeem", method: "POST", contentType: "application/json", body, throw: false });
+    if (response.status !== 200 || typeof response.json.share !== "string") {
+      throw new Error("Wrong code, expired link, or link already used. Create a new link after 5 failed attempts.");
+    }
+
+    return response.json.share;
   }
 
 

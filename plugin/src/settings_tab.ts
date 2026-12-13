@@ -42,7 +42,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
           state = "error";
         }
       }
-      if (/Unable|Invalid|failed|Retrying/i.test(plugin.status)) {
+      if (/Unable|Invalid|failed|Retrying|HTTPS is required/i.test(plugin.status)) {
         state = "error";
       }
       status.setAttribute("data-state", state);

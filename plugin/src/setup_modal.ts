@@ -10,15 +10,17 @@ export class SetupModal extends Modal {
   private link = "";
   private code = "";
   private apply: (data: SetupData) => Promise<void>;
+  private redeem: (server: string, id: string, proof: string) => Promise<string>;
   private busy = false;
   private closed = false;
   private message: HTMLElement | null = null;
   private button: ButtonComponent | null = null;
 
 
-  constructor(app: App, apply: (data: SetupData) => Promise<void>) {
+  constructor(app: App, apply: (data: SetupData) => Promise<void>, redeem: (server: string, id: string, proof: string) => Promise<string>) {
     super(app);
     this.apply = apply;
+    this.redeem = redeem;
   }
 
 
@@ -27,11 +29,11 @@ export class SetupModal extends Modal {
     this.contentEl.createEl("h2", { text: "Import settings" });
     this.contentEl.createEl("p", { text: "Paste a setup link from your other device and enter its code. This replaces this device's SyncIO connection and starts sync." });
     new Setting(this.contentEl).setName("Setup link").addTextArea((input) => {
-      input.inputEl.maxLength = 45000;
+      input.inputEl.maxLength = 65000;
       input.inputEl.spellcheck = false;
       input.inputEl.autocomplete = "off";
       input.inputEl.setAttribute("aria-label", "Setup link");
-      input.setPlaceholder("syncio://setup/v1/...").onChange((value) => { this.link = value; });
+      input.setPlaceholder("syncio://setup/v2/...").onChange((value) => { this.link = value; });
     });
     new Setting(this.contentEl).setName("Confirmation code").addText((input) => {
       input.inputEl.maxLength = 6;
@@ -65,7 +67,7 @@ export class SetupModal extends Modal {
     this.button?.setDisabled(true);
     this.message?.setText("Reading settings...");
     try {
-      const data = await decode_setup(this.link, this.code);
+      const data = await decode_setup(this.link, this.code, this.redeem);
       if (!this.closed) {
         await this.apply(data);
         this.close();

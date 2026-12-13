@@ -7,6 +7,8 @@ from server.config import load_config
 from server.core.events import publish
 from server.core import storage
 from server.core.storage import chunk_path, open_store, check_epoch
+from server.core.quota import refresh_usage
+from server.core.security import checked_path
 
 
 
@@ -101,7 +103,7 @@ def collect_history(slot, days=30, versions=20, now=None):
         if row and row["vault_name"]:
             root = storage.DATA_DIR / slot / row["vault_name"]
             for path, revision in removed:
-                (root / path / (revision + ".crypt")).unlink(missing_ok=True)
+                checked_path(storage.DATA_DIR, root / path / (revision + ".crypt")).unlink(missing_ok=True)
             active = {row["revision"] for row in connection.execute("SELECT revision FROM objects WHERE slot = ?", (slot,)).fetchall()}
             for path in root.glob("**/*.crypt"):
                 if path.stem not in active and path.stat().st_mtime < now - 86400:
@@ -109,6 +111,7 @@ def collect_history(slot, days=30, versions=20, now=None):
         for chunk_id in removed_chunks:
             if not connection.execute("SELECT 1 FROM chunks WHERE slot = ? AND id = ?", (slot, chunk_id)).fetchone():
                 chunk_path(slot, chunk_id).unlink(missing_ok=True)
+        refresh_usage(connection, slot, storage.DATA_DIR / slot)
     if removed:
         publish(slot)
 

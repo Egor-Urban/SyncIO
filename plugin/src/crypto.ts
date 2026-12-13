@@ -55,6 +55,9 @@ export class VaultCrypto {
 
 
   async setup(password: string): Promise<NonNullable<SlotInfo["crypto"]>> {
+    if (password.length < 16) {
+      throw new Error("Use an encryption key with at least 16 characters.");
+    }
     const salt = to_base64(crypto.getRandomValues(new Uint8Array(16)));
     await this.unlock(password, salt);
     const check = await this.pack("SyncIO key check v1", "key-check");

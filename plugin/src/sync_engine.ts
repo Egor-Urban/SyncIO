@@ -209,6 +209,9 @@ export class SyncEngine {
     }
 
     const info = response.json as SlotInfo;
+    if (info.initialized && this.connection.encryption_required() && !info.encryption) {
+      throw new Error("Server vault settings changed. Sync was stopped.");
+    }
     if (info.initialized && info.vault_name !== name) {
       throw new Error("Open the vault named " + info.vault_name);
     }
@@ -259,6 +262,14 @@ export class SyncEngine {
 
       let encryption_key = password || read_encryption_key(this.plugin.app, this.namespace);
       const use_encryption = this.info!.initialized ? this.info!.encryption : encryption;
+      if (!use_encryption && this.connection.encryption_required()) {
+        this.key_dismissed = true;
+        throw new Error("Encryption is required for this vault");
+      }
+      if (encryption && this.info!.initialized && !this.info!.encryption) {
+        this.key_dismissed = true;
+        throw new Error("Server encryption does not match these settings");
+      }
       this.cipher = new VaultCrypto();
       if (!this.info!.initialized || this.info!.encryption && !this.info!.crypto) {
         let crypto_data = null;
@@ -284,6 +295,9 @@ export class SyncEngine {
           throw new Error("Unable to set up the vault");
         }
 
+        if (!response.json.initialized || response.json.encryption !== use_encryption || response.json.vault_name !== this.plugin.app.vault.getName()) {
+          throw new Error("Server setup response is not valid");
+        }
         this.info = response.json;
       }
 

@@ -2,6 +2,7 @@
 
 export const FOLDER_DATA = "syncio:folder";
 export const BINARY_DATA = "syncio:binary:";
+export const MAX_FILE_SIZE = 256 * 1024 * 1024;
 
 
 

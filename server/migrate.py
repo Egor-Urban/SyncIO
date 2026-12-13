@@ -1,8 +1,7 @@
 # ./server/migrate.py
 
-# Version: 0.1.0
+# Version: 1.0.0
 # Project: SyncIO
-# License: MIT
 # Developer: Egor Urban
 
 import sqlite3
@@ -19,7 +18,7 @@ from server.core.auth import DB_PATH
 from server.core.storage import open_store
 
 TABLES = {
-    "slots": ["secret_hash", "salt", "password_hash", "vault_name", "encryption", "crypto", "epoch", "login_hash", "data_context"],
+    "slots": ["secret_hash", "salt", "password_hash", "vault_name", "encryption", "crypto", "epoch", "login_hash", "data_context", "password_cost"],
     "sessions": ["token_hash", "secret_hash", "expires"],
     "vault_settings": ["slot", "revision", "data"],
     "objects": ["cursor", "slot", "path", "revision", "base", "data", "created", "mode", "refs"],
@@ -45,6 +44,8 @@ def main():
             for table in TABLES:
                 if target.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
                     raise SystemExit("PostgreSQL tables must be empty")
+            target.execute("DELETE FROM setup_transfers")
+            target.execute("DELETE FROM slot_usage")
 
             for table, columns in TABLES.items():
                 exists = source.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
@@ -56,6 +57,7 @@ def main():
                 for row in source.execute(f"SELECT * FROM {table}"):
                     data = dict(row)
                     data.setdefault("epoch", 0)
+                    data.setdefault("password_cost", 16384)
                     if table == "objects":
                         body = json.loads(data["data"])
                         data.setdefault("created", int(time.time()))

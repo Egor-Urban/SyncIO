@@ -1,8 +1,7 @@
 # ./server/release.py
 
-# Version: 0.1.0
+# Version: 1.0.0
 # Project: SyncIO
-# License: MIT
 # Developer: Egor Urban
 
 import argparse
@@ -11,11 +10,17 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from server.core.security import private_directory
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 KEY_PATH = PROJECT_DIR / "plugin" / ".cache" / "release_key.pem"
@@ -34,8 +39,11 @@ def main():
     if package["version"] != manifest["version"]:
         raise SystemExit("Plugin versions must match")
 
-    KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    private_directory(KEY_PATH.parent)
+    if KEY_PATH.is_symlink():
+        raise SystemExit("Release key must not be a link")
     if KEY_PATH.exists():
+        KEY_PATH.chmod(0o600)
         key = serialization.load_pem_private_key(KEY_PATH.read_bytes(), password=None)
     else:
         if old_source and not args.new_key:
@@ -64,6 +72,7 @@ def main():
         path = PROJECT_DIR / "plugin" / name
         if path.is_file():
             files[name] = path.read_text(encoding="utf-8")
+    files["LICENSE"] = (PROJECT_DIR / "LICENSE").read_text(encoding="utf-8")
 
     package = {"files": files}
     payload = json.dumps(package, ensure_ascii=False, separators=(",", ":")).encode()

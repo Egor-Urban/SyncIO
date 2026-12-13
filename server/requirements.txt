@@ -1,8 +1,12 @@
 # ./server/requirements.txt
 
-fastapi>=0.115,<1
-uvicorn>=0.34,<1
-websockets>=14,<17
-cryptography>=50.0.2,<51
-psycopg[binary]>=3.2,<4
-prompt_toolkit>=3.0.52,<4
+fastapi==0.167.0
+uvicorn==0.56.0
+websockets==16.1.1
+cryptography==50.0.2
+psycopg[binary]==3.3.10
+prompt_toolkit==3.0.53
+starlette==1.10.0
+pydantic==2.14.4
+anyio==4.16.0
+h11==0.16.0

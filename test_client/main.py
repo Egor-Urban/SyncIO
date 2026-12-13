@@ -1,8 +1,7 @@
 # ./test_client/main.py
 
-# Version: 0.1.0
+# Version: 1.0.0
 # Project: SyncIO
-# License: MIT
 # Developer: Egor Urban
 
 import base64
@@ -10,14 +9,17 @@ import hashlib
 import ipaddress
 import json
 import secrets
+import uuid
 from getpass import getpass
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+CLIENT_ID = str(uuid.uuid4())
+
 
 
 def send_request(base_url, method, path, token="", body=None):
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "X-SyncIO-Client": CLIENT_ID, "X-SyncIO-Platform": "test", "X-SyncIO-Data-Context": "1"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
@@ -37,7 +39,7 @@ def send_request(base_url, method, path, token="", body=None):
 
             return result
     except HTTPError as error:
-        print(f"HTTP {error.code}: {error.read().decode()}")
+        print(f"HTTP {error.code}: Unable to connect")
     except (URLError, TimeoutError, OSError, json.JSONDecodeError):
         print("Unable to connect")
 
@@ -49,8 +51,8 @@ def make_crypto_data():
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     password = getpass("Encryption key: ")
-    if not password:
-        raise ValueError("Encryption key is empty")
+    if len(password) < 16:
+        raise ValueError("Use an encryption key with at least 16 characters")
 
     salt = secrets.token_bytes(16)
     key = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600000, dklen=64)
@@ -76,6 +78,13 @@ def main():
         scheme = "https"
 
     base_url = f"{scheme}://{host}:{port}"
+    local = False
+    for value in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"):
+        network = ipaddress.ip_network(value)
+        if address.version == network.version and address in network:
+            local = True
+    if scheme != "https" and not local:
+        raise SystemExit("Use HTTPS for a public server")
     token = ""
     while True:
         print("\n1. Log in\n2. Check session\n3. Set up vault\n4. Log out\n5. Check closed URL\n6. Read sync settings\n7. Read changes\n0. Exit")

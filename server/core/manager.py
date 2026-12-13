@@ -18,8 +18,8 @@ class ServerManager:
 
     async def read_password(self):
         password = await self.session.prompt_async("Slot password: ", is_password=True)
-        if not password or len(password) > 1024:
-            print("Use 1 to 1024 characters.")
+        if not 12 <= len(password) <= 1024:
+            print("Use 12 to 1024 characters.")
 
             return None
 
@@ -41,6 +41,7 @@ class ServerManager:
 
         for number, slot in enumerate(slots, start=1):
             vault_name = slot["vault_name"] or "Not set"
+            vault_name = "".join(char if char.isprintable() else "?" for char in vault_name)
             slot_id = slot["secret_hash"]
             print(f"{number}. Vault: {vault_name} | ID: {slot_id}")
 
@@ -152,6 +153,6 @@ class ServerManager:
                     print("Choose a menu number.")
             except (KeyboardInterrupt, EOFError):
                 return
-            except Exception:
-                log.exception("Server menu action failed")
+            except Exception as error:
+                log.error("Server menu action failed (%s)", type(error).__name__)
                 print("Unable to run this action. Check the server logs.")

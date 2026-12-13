@@ -4,6 +4,7 @@ import { Platform, Plugin, requestUrl, RequestUrlResponse } from "obsidian";
 
 import { load_secret_ref } from "./secret_store";
 import { hash_bytes } from "./crypto";
+import { check_transport } from "./network_policy";
 
 
 
@@ -23,6 +24,7 @@ export class Connection {
   private client_id = "";
   private context_scope = "";
   private context_hash = "";
+  private context_encryption = false;
   private token = "";
   private expires_at = 0;
   private generation = 0;
@@ -47,6 +49,7 @@ export class Connection {
     this.server_port = saved?.server_port ?? this.server_port;
     this.context_scope = saved?.context_scope ?? "";
     this.context_hash = saved?.context_hash ?? "";
+    this.context_encryption = saved?.context_encryption === true;
     this.client_id = saved?.client_id ?? "";
     if (typeof this.client_id !== "string" || !/^[a-f0-9-]{36}$/.test(this.client_id)) {
       this.client_id = crypto.randomUUID();
@@ -126,7 +129,7 @@ export class Connection {
   }
 
 
-  async use_settings(server: string, secret: string, password: string): Promise<void> {
+  async use_settings(server: string, secret: string, password: string, context = secret, encryption = false): Promise<void> {
     const url = new URL(server);
     this.protocol = url.protocol.slice(0, -1);
     this.secure_origin = this.protocol === "https" ? url.origin : "";
@@ -134,6 +137,10 @@ export class Connection {
     this.server_port = url.port || (this.protocol === "https" ? "443" : "80");
     this.secret = secret;
     this.password = password;
+    this.context_scope = url.host + "/" + await hash_bytes(new TextEncoder().encode(secret));
+    this.context_hash = await hash_bytes(new TextEncoder().encode(context));
+    this.context_encryption = encryption;
+    await this.save_local({ context_scope: this.context_scope, context_hash: this.context_hash, context_encryption: encryption });
     await this.save_connection();
     if (this.status === "Unable to save settings") {
       throw new Error(this.status);
@@ -151,9 +158,19 @@ export class Connection {
       if (typeof options === "string") {
         options = { url: options };
       }
-      const request = { ...options, headers: { ...this.client_headers(), ...options.headers } };
+      check_transport(options.url);
+      let identity = {};
+      if (new URL(options.url).origin === this.base_url()) {
+        identity = this.client_headers();
+      }
+      const request = { ...options, headers: { ...identity, ...options.headers } };
 
-      return await Promise.race([requestUrl(request), timeout]);
+      const response = await Promise.race([requestUrl(request), timeout]);
+      if (response.arrayBuffer && response.arrayBuffer.byteLength > 16 * 1024 * 1024) {
+        throw new Error("Server response is too large");
+      }
+
+      return response;
     } finally {
       clearTimeout(timer);
     }
@@ -217,6 +234,11 @@ export class Connection {
   }
 
 
+  encryption_required(): boolean {
+    return this.context_encryption;
+  }
+
+
   client_headers(): Record<string, string> {
     let platform = "desktop";
     if (Platform.isIosApp) {
@@ -245,7 +267,10 @@ export class Connection {
     if (this.secure_origin !== secure_origin) {
       try {
         await this.send({ url: secure_origin + "/session", method: "GET", throw: false }, 4000);
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && /certificate|ERR_CERT|CERT_VERIFY|trust evaluation|-1202/i.test(error.message)) {
+          throw new Error("HTTPS certificate could not be verified.");
+        }
         protocol = "http";
       }
     }
@@ -261,6 +286,7 @@ export class Connection {
     if (protocol === "https") {
       this.secure_origin = secure_origin;
     }
+    check_transport(this.base_url());
     await this.save_local({ protocol, secure_origin: this.secure_origin });
     if (generation !== this.generation || this.stopped) {
       throw new Error("Connection settings changed");
@@ -354,17 +380,23 @@ export class Connection {
       const context = session.json.data_context ?? secret;
       const context_hash = await hash_bytes(new TextEncoder().encode(context));
       const secret_hash = await hash_bytes(new TextEncoder().encode(secret));
-      const context_scope = base_url + "/" + secret_hash;
-      if (this.context_scope === context_scope && this.context_hash && this.context_hash !== context_hash) {
+      const context_scope = new URL(base_url).host + "/" + secret_hash;
+      const same_scope = this.context_scope === context_scope || this.context_scope === base_url + "/" + secret_hash;
+      if (same_scope && this.context_hash && this.context_hash !== context_hash) {
         throw new Error("Server data context changed");
       }
+      if (same_scope && this.context_encryption && session.json.initialized && session.json.encryption !== true) {
+        throw new Error("Server encryption changed");
+      }
+      const context_encryption = same_scope && this.context_encryption || session.json.encryption === true;
       if (generation !== this.generation || this.stopped) {
         return;
       }
-      if (this.context_scope !== context_scope || this.context_hash !== context_hash) {
-        await this.save_local({ context_scope, context_hash });
+      if (this.context_scope !== context_scope || this.context_hash !== context_hash || this.context_encryption !== context_encryption) {
+        await this.save_local({ context_scope, context_hash, context_encryption });
         this.context_scope = context_scope;
         this.context_hash = context_hash;
+        this.context_encryption = context_encryption;
       }
 
       if (generation === this.generation && !this.stopped) {
@@ -374,11 +406,12 @@ export class Connection {
         this.retry_at = Date.now() + 30000;
         this.set_status("✅ Connected");
       }
-    } catch {
+    } catch (error) {
       if (generation === this.generation && !this.stopped) {
         this.protocol_address = "";
         this.retry_at = Date.now() + 10000;
-        this.set_status("Unable to connect. Retrying...");
+        const message = error instanceof Error ? error.message : "";
+        this.set_status(message === "HTTPS is required for public servers." ? message : "Unable to connect. Retrying...");
       }
     } finally {
       if (this.active_generation === generation) {

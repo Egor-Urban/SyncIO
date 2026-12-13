@@ -3,7 +3,7 @@
 import { Connection } from "./connection";
 import { decode_text, from_base64, hash_bytes, to_base64, VaultCrypto } from "./crypto";
 import { LocalStore } from "./local_store";
-import { BlockInfo, FileHeader, FileObject, FileState, FOLDER_DATA } from "./sync_types";
+import { BlockInfo, FileHeader, FileObject, FileState, FOLDER_DATA, MAX_FILE_SIZE } from "./sync_types";
 import { BlockTransfer } from "./block_transfer";
 import { apply_patch, make_patch } from "./text_patch";
 
@@ -193,7 +193,7 @@ export class FileCodec {
         data = to_base64(await this.blocks.download(blocks, header.size!));
       } else {
         const ids = manifest as string[];
-        if (!Array.isArray(ids) || ids.length > 8192 || !ids.every((id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id))) {
+        if (!Array.isArray(ids) || ids.length > MAX_FILE_SIZE / (1024 * 1024) || !ids.every((id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id))) {
           throw new Error("Invalid file chunks");
         }
 

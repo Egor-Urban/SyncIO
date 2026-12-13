@@ -4,7 +4,7 @@ import { MarkdownView, Plugin, TFile } from "obsidian";
 
 import { from_base64, to_base64 } from "./crypto";
 import { PathMap, PathConflictError } from "./path_map";
-import { FileState, FOLDER_DATA, SyncPolicy } from "./sync_types";
+import { FileState, FOLDER_DATA, MAX_FILE_SIZE, SyncPolicy } from "./sync_types";
 
 
 
@@ -33,6 +33,11 @@ export class VaultFiles {
     }
 
     const config_dir = this.plugin.app.vault.configDir;
+    const own_directory = this.plugin.manifest.dir ?? config_dir + "/plugins/" + this.plugin.manifest.id;
+    const name = path.toLowerCase();
+    if (name === own_directory.toLowerCase() || name.startsWith(own_directory.toLowerCase() + "/")) {
+      return false;
+    }
     if (path === config_dir || path === config_dir + "/plugins" || path === config_dir + "/themes") {
       return false;
     }
@@ -47,7 +52,7 @@ export class VaultFiles {
 
     const parts = relative.split("/");
     if (parts[0] === "plugins") {
-      if (parts[1] === this.plugin.manifest.id) {
+      if (parts[1]?.toLowerCase() === this.plugin.manifest.id.toLowerCase()) {
         return false;
       }
 
@@ -116,6 +121,9 @@ export class VaultFiles {
     }
     if (stat.type === "folder") {
       return { data: FOLDER_DATA, mtime: stat.mtime };
+    }
+    if (stat.size > MAX_FILE_SIZE) {
+      throw new PathConflictError("File is too large to sync (max 256 MB): " + path);
     }
 
     const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
