@@ -8,6 +8,8 @@ import { encryption_key_id, read_encryption_key } from "./secret_store";
 import { encode_setup, SetupData } from "./setup_data";
 import { SetupModal } from "./setup_modal";
 import { SyncEngine } from "./sync_engine";
+import { read_slot } from "./server_data";
+import { as_record } from "./validation";
 
 
 
@@ -36,7 +38,7 @@ export class SetupTransfer {
     const details = container.createEl("details", { cls: "syncio-transfer" });
     details.createEl("summary", { text: "Transfer settings" });
     const content = details.createDiv({ cls: "syncio-transfer-content" });
-    content.createEl("p", { text: "Copy the encrypted link to your other device, then enter the code there. One use, 5 minutes, 5 code attempts. Only a random key share is kept on the server. Send the link and code separately." });
+    content.createEl("p", { text: "Copy the encrypted link using your device's Copy action and open SyncIO on the other device to import it. One use, 5 minutes, 5 code attempts. Only a random key share is kept on the server. Send the link and code separately." });
     new Setting(content).setClass("syncio-actions").addButton((button) => {
       button.setButtonText("Import").onClick(() => {
         this.modal?.close();
@@ -75,17 +77,21 @@ export class SetupTransfer {
         throw new Error("Unable to read server settings");
       }
       const name = this.plugin.app.vault.getName();
-      if (response.json.initialized && response.json.vault_name !== name) {
-        throw new Error("Open the vault named " + response.json.vault_name);
+      const slot = read_slot(response.json);
+      if (slot.initialized && slot.vault_name !== name) {
+        throw new Error("Open the vault named " + slot.vault_name);
       }
       const namespace = await hash_bytes(new TextEncoder().encode(connection.base_url() + "/" + connection.get_data_context() + "/" + name));
-      const encrypted = response.json.initialized ? response.json.encryption : encryption;
+      const encrypted = slot.initialized ? slot.encryption : encryption;
       const encryption_key = read_encryption_key(this.plugin.app, namespace) || key;
       if (encrypted && !encryption_key) {
         throw new Error("Enter the encryption key before creating a link.");
       }
-      if (encrypted && response.json.initialized) {
-        await new VaultCrypto().verify(encryption_key, response.json.crypto);
+      if (encrypted && slot.initialized) {
+        if (!slot.crypto) {
+          throw new Error("Encryption key data is missing");
+        }
+        await new VaultCrypto().verify(encryption_key, slot.crypto);
       }
       const data: SetupData = { v: 1, server: connection.base_url(), secret: connection.secret, data_context: connection.get_data_context(), password: connection.password, key: encrypted ? encryption_key : "", vault_name: name, encryption: encrypted, policy: this.engine.policy, expires: Date.now() + 5 * 60 * 1000 };
       const setup = await encode_setup(data);
@@ -102,15 +108,9 @@ export class SetupTransfer {
       output.createDiv({ cls: "syncio-setup-code", text: "Code: " + setup.code });
       output.createDiv({ cls: "syncio-transfer-note", text: "Valid for 5 minutes. Use the same vault name: " + name });
       new Setting(output).setClass("syncio-actions").addButton((button) => {
-        button.setButtonText("Copy link").onClick(async () => {
-          try {
-            await navigator.clipboard.writeText(input.value);
-            new Notice("Setup link copied. Send the code separately.");
-          } catch {
-            input.focus();
-            input.select();
-            new Notice("Link selected. Copy it with your device's Copy action.");
-          }
+        button.setButtonText("Select link").onClick(() => {
+          input.focus();
+          input.select();
         });
       });
       this.expires = window.setTimeout(() => {
@@ -155,11 +155,12 @@ export class SetupTransfer {
   private async redeem(server: string, id: string, proof: string): Promise<string> {
     const body = JSON.stringify({ id, proof });
     const response = await this.connection.send({ url: server + "/transfers/redeem", method: "POST", contentType: "application/json", body, throw: false });
-    if (response.status !== 200 || typeof response.json.share !== "string") {
+    const share = response.status === 200 ? as_record(response.json)?.share : undefined;
+    if (typeof share !== "string") {
       throw new Error("Wrong code, expired link, or link already used. Create a new link after 5 failed attempts.");
     }
 
-    return response.json.share;
+    return share;
   }
 
 

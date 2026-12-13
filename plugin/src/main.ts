@@ -1,7 +1,7 @@
 // ./plugin/src/main.ts
 
 /*
- * Version: 1.0.1
+ * Version: 1.0.2
  * Project: SyncIO
  * Developer: Egor Urban
  */
@@ -36,8 +36,9 @@ export default class SyncIOPlugin extends Plugin {
     void engine.resume();
     this.registerInterval(window.setInterval(() => { void connection.check_connection(); }, 30000));
     this.registerDomEvent(window, "online", () => { void connection.check_connection(true); engine.changed(); void engine.resume(); });
-    this.registerDomEvent(document, "visibilitychange", () => {
-      if (!document.hidden) {
+    const workspace_document = this.app.workspace.containerEl.ownerDocument;
+    this.registerDomEvent(workspace_document, "visibilitychange", () => {
+      if (!workspace_document.hidden) {
         void connection.check_connection(true);
         engine.changed();
         void engine.resume();

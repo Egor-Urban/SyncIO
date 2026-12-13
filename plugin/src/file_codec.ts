@@ -6,6 +6,13 @@ import { LocalStore } from "./local_store";
 import { BlockInfo, FileHeader, FileObject, FileState, FOLDER_DATA, MAX_FILE_SIZE } from "./sync_types";
 import { BlockTransfer } from "./block_transfer";
 import { apply_patch, make_patch } from "./text_patch";
+import { is_relative_path } from "./path_map";
+import { as_record, is_list, is_natural, null_record } from "./validation";
+
+
+function is_chunk_id(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
 
 
 
@@ -34,28 +41,46 @@ export class FileCodec {
 
 
   async fetch_object(revision: string): Promise<FileObject> {
-    const cached = await this.store.get<FileObject>("object-" + revision);
-    let object = cached;
-    if (!object) {
+    const cached = await this.store.get<unknown>("object-" + revision);
+    let value = cached;
+    if (!value) {
       const response = await this.connection.request("GET", "/objects/" + revision, undefined, this.version);
       if (response.status !== 200) {
         throw new Error("Unable to read a file revision");
       }
 
-      object = response.json;
+      value = response.json;
     }
-    if (!object || (object.epoch ?? 0) !== this.epoch || ![1, 2].includes(object.v) || object.revision !== revision || typeof object.path !== "string" || typeof object.header !== "string" || typeof object.body !== "string" || !["snapshot", "patch", "delete"].includes(object.mode) || object.base !== null && typeof object.base !== "string") {
+    const object = this.read_object(value);
+    if (object.revision !== revision) {
       throw new Error("Invalid file revision");
     }
-    if (object.v === 2 && (!Array.isArray(object.chunks) || object.chunks.length > 8192 || !object.chunks.every((id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)))) {
-      throw new Error("Invalid block list");
-    }
-
     if (!cached) {
       await this.store.set("object-" + revision, object);
     }
 
     return object;
+  }
+
+
+  private read_object(value: unknown): FileObject {
+    const object = as_record(value);
+    if (!object || (object.epoch != null && !is_natural(object.epoch)) || (object.epoch ?? 0) !== this.epoch ||
+      (object.v !== 1 && object.v !== 2) || typeof object.revision !== "string" || typeof object.path !== "string" ||
+      typeof object.header !== "string" || typeof object.body !== "string" ||
+      (object.mode !== "snapshot" && object.mode !== "patch" && object.mode !== "delete") ||
+      (object.base !== null && typeof object.base !== "string")) {
+      throw new Error("Invalid file revision");
+    }
+    const chunks = is_list(object.chunks) && object.chunks.length <= 8192 && object.chunks.every(is_chunk_id) ? object.chunks : undefined;
+    if (object.v === 2 && !chunks) {
+      throw new Error("Invalid block list");
+    }
+
+    return {
+      epoch: object.epoch ?? undefined, v: object.v, path: object.path, revision: object.revision,
+      base: object.base, mode: object.mode, header: object.header, body: object.body, chunks,
+    };
   }
 
 
@@ -73,14 +98,16 @@ export class FileCodec {
 
         return;
       }
-      if (response.status !== 200 || !Array.isArray(response.json) || !response.json.length || response.json.length > requested.length) {
+      const objects = response.status === 200 ? response.json : undefined;
+      if (!is_list(objects) || !objects.length || objects.length > requested.length) {
         throw new Error("Unable to read file revisions");
       }
 
       const received = new Set<string>();
-      const saved: Record<string, FileObject> = Object.create(null);
-      for (const object of response.json as FileObject[]) {
-        if (!object || !requested.includes(object.revision) || typeof object.body !== "string" || typeof object.header !== "string") {
+      const saved = null_record<FileObject>();
+      for (const value of objects) {
+        const object = this.read_object(value);
+        if (!requested.includes(object.revision) || received.has(object.revision)) {
           throw new Error("Invalid file revision");
         }
         received.add(object.revision);
@@ -93,11 +120,11 @@ export class FileCodec {
 
 
   private async read_header(object: FileObject): Promise<FileHeader> {
-    const header = JSON.parse(await this.cipher.unpack(object.header, this.context(object, "header"))) as FileHeader;
-    if (!header || typeof header.path !== "string" || !header.path || header.path.startsWith("/") || header.path.includes("\\") || /[\x00-\x1f]/.test(header.path) || header.path.split("/").some((part) => !part || part === "." || part === "..")) {
+    const header = as_record(JSON.parse(await this.cipher.unpack(object.header, this.context(object, "header"))));
+    if (typeof header?.path !== "string" || !is_relative_path(header.path)) {
       throw new Error("Invalid file path");
     }
-    if (!Number.isFinite(header.mtime) || typeof header.binary !== "boolean" || !Number.isInteger(header.depth) || header.depth < 0 || header.depth > 20 || typeof header.hash !== "string") {
+    if (typeof header.mtime !== "number" || !Number.isFinite(header.mtime) || typeof header.binary !== "boolean" || !is_natural(header.depth) || header.depth > 20 || typeof header.hash !== "string") {
       throw new Error("Invalid file metadata");
     }
     if (object.mode !== "delete" && !/^[a-f0-9]{64}$/.test(header.hash) || header.chunks !== undefined && typeof header.chunks !== "boolean") {
@@ -106,14 +133,18 @@ export class FileCodec {
     if (header.folder !== undefined && typeof header.folder !== "boolean" || header.folder && (object.mode === "patch" || header.chunks || !header.binary || header.depth !== 0)) {
       throw new Error("Invalid folder metadata");
     }
-    if (header.block_format !== undefined && (header.block_format !== 1 || object.v !== 2 || !header.chunks || !Number.isSafeInteger(header.size) || header.size! < 0)) {
+    const size = is_natural(header.size) ? header.size : undefined;
+    if (header.block_format !== undefined && (header.block_format !== 1 || object.v !== 2 || !header.chunks || size === undefined)) {
       throw new Error("Invalid block metadata");
     }
     if (await this.cipher.path(header.path) !== object.path) {
       throw new Error("File path check failed");
     }
 
-    return header;
+    return {
+      path: header.path, mtime: header.mtime, hash: header.hash, binary: header.binary, depth: header.depth,
+      chunks: header.chunks, folder: header.folder, block_format: header.block_format, size,
+    };
   }
 
 
@@ -183,17 +214,25 @@ export class FileCodec {
 
     let header = await this.read_header(object);
     if (header.chunks && data !== null) {
-      const manifest = JSON.parse(data);
+      const manifest: unknown = JSON.parse(data);
       if (header.block_format === 1) {
-        const blocks = manifest as BlockInfo[];
-        if (!Array.isArray(blocks) || JSON.stringify(blocks.map((block) => block?.id)) !== JSON.stringify(object.chunks)) {
+        if (!is_list(manifest) || manifest.length !== object.chunks?.length || header.size === undefined) {
           throw new Error("Block list check failed");
         }
+        const blocks: BlockInfo[] = manifest.map((value, index) => {
+          const block = as_record(value);
+          if (!is_chunk_id(block?.id) || block.id !== object.chunks?.[index] ||
+            typeof block.key !== "string" || !is_chunk_id(block.hash) || !is_natural(block.size)) {
+            throw new Error("Block list check failed");
+          }
 
-        data = to_base64(await this.blocks.download(blocks, header.size!));
+          return { id: block.id, key: block.key, hash: block.hash, size: block.size };
+        });
+
+        data = to_base64(await this.blocks.download(blocks, header.size));
       } else {
-        const ids = manifest as string[];
-        if (!Array.isArray(ids) || ids.length > MAX_FILE_SIZE / (1024 * 1024) || !ids.every((id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id))) {
+        const ids = manifest;
+        if (!is_list(ids) || ids.length > MAX_FILE_SIZE / (1024 * 1024) || !ids.every(is_chunk_id)) {
           throw new Error("Invalid file chunks");
         }
 
@@ -201,11 +240,12 @@ export class FileCodec {
         let length = 0;
         for (let index = 0; index < ids.length; index++) {
           const response = await this.connection.request("GET", "/chunks/" + ids[index], undefined, this.version);
-          if (response.status !== 200 || await hash_bytes(new TextEncoder().encode(response.json.data)) !== ids[index]) {
+          const chunk = response.status === 200 ? as_record(response.json)?.data : undefined;
+          if (typeof chunk !== "string" || await hash_bytes(new TextEncoder().encode(chunk)) !== ids[index]) {
             throw new Error("Chunk check failed");
           }
 
-          const plain = await this.cipher.unpack(response.json.data, this.context(object, "chunk-" + index));
+          const plain = await this.cipher.unpack(chunk, this.context(object, "chunk-" + index));
           const part = from_base64(plain);
           if (part.length > 1024 * 1024) {
             throw new Error("Invalid file chunk size");
@@ -222,7 +262,7 @@ export class FileCodec {
         throw new Error("Patch base is missing");
       }
 
-      const edits = JSON.parse(await this.cipher.unpack(patch.body, this.context(patch, "body")));
+      const edits: unknown = JSON.parse(await this.cipher.unpack(patch.body, this.context(patch, "body")));
       const text = new TextDecoder("utf-8", { fatal: true }).decode(from_base64(data));
       data = to_base64(new TextEncoder().encode(apply_patch(text, edits)));
       header = await this.read_header(patch);

@@ -10,12 +10,13 @@ const esbuild = require("esbuild");
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "syncio-security-"));
 const modules = {};
-for (const name of ["crypto", "setup_data", "network_policy", "text_patch", "block_transfer", "sync_policy", "vault_files", "connection"]) {
+class TestFile {}
+for (const name of ["crypto", "setup_data", "network_policy", "text_patch", "block_transfer", "sync_policy", "server_data", "path_map", "vault_files", "connection"]) {
   const file = path.join(directory, name + ".cjs");
   esbuild.buildSync({ entryPoints: [path.join(__dirname, "../src/", name + ".ts")], outfile: file, bundle: true, format: "cjs", platform: "node", external: ["obsidian"] });
   if (name === "vault_files") {
     const output = { exports: {} };
-    vm.runInNewContext(fs.readFileSync(file, "utf8"), { module: output, require: () => ({}) });
+    vm.runInNewContext(fs.readFileSync(file, "utf8"), { module: output, require: () => ({ TFile: TestFile }) });
     modules[name] = output.exports;
   } else if (name !== "connection") {
     modules[name] = require(file);
@@ -36,7 +37,7 @@ function connection_fixture(handler) {
 
     return handler(options);
   };
-  const context = { module: output, require: () => ({ Platform: {}, requestUrl: request }), crypto, Uint8Array, TextEncoder, TextDecoder, URL, Error, atob, btoa, setTimeout, clearTimeout };
+  const context = { module: output, require: () => ({ Platform: {}, requestUrl: request }), crypto, Uint8Array, TextEncoder, TextDecoder, URL, Error, atob, btoa, window: { setTimeout, clearTimeout } };
   vm.runInNewContext(fs.readFileSync(path.join(directory, "connection.cjs"), "utf8"), context);
 
   return { connection: new output.exports.Connection(plugin), calls, saved: () => saved };
@@ -180,6 +181,61 @@ test("vault sync refuses SyncIO files even if an old policy explicitly includes 
   assert.equal(files.allowed(".obsidian/plugins/SyncIO/main.js"), false);
   assert.equal(files.allowed(".obsidian/plugins/local-syncio/manifest.json"), false);
   assert.equal(files.allowed(".obsidian/plugins/calendar/main.js"), true);
+});
+
+
+test("sync validates server data and preserves support for slots without protocol metadata", () => {
+  const { read_slot, read_settings, read_snapshot, read_changes } = modules.server_data;
+  assert.equal(read_slot({ initialized: false, encryption: false }).vault_name, null);
+  assert.throws(() => read_slot({ initialized: true, encryption: false }), /Invalid server vault settings/);
+  assert.throws(() => read_settings({ revision: 1, data: { policy: 123 } }), /Invalid sync settings/);
+  assert.throws(() => read_snapshot({ cursor: 9, entries: [null] }), /Invalid server snapshot/);
+  assert.throws(() => read_changes([{ cursor: 10, path: "note", revision: "a" }, { cursor: 10, path: "note", revision: "b" }], 9), /Invalid change log/);
+  assert.deepEqual(read_changes([{ cursor: 10, path: "note", revision: "a" }], 9), [{ cursor: 10, path: "note", revision: "a" }]);
+});
+
+
+test("relative sync paths reject ASCII controls and invalid segments", () => {
+  const { is_relative_path } = modules.path_map;
+  assert.equal(is_relative_path("notes/Заметка.md"), true);
+  for (const invalid of ["../note", "/note", "notes//note", "notes\\note", "notes/no\u0000te", "notes/no\u001fte"]) {
+    assert.equal(is_relative_path(invalid), false);
+  }
+});
+
+
+test("synced deletion uses Obsidian's preference and does not acknowledge a refused deletion", async () => {
+  const { VaultFiles } = modules.vault_files;
+  const file = new TestFile();
+  file.path = "note.md";
+  let present = true;
+  let remove = false;
+  const seen = [];
+  const app = {
+    vault: {
+      configDir: ".obsidian",
+      getAbstractFileByPath: () => file,
+      adapter: { exists: async () => present },
+    },
+    fileManager: {
+      trashFile: async (target) => {
+        seen.push(target);
+        if (remove) {
+          present = false;
+          return; // Obsidian 1.11.4 returns void.
+        }
+        return false;
+      },
+    },
+  };
+  const paths = { to_local: (value) => value, owns: () => true, exact_exists: async () => present };
+  const vault = new VaultFiles({ app, manifest: { id: "syncio" } }, () => ({}), paths);
+  vault.read_local = async () => (present ? { data: "original" } : null);
+  await assert.rejects(vault.apply_local(file.path, "original", { data: null }), /Unable to move/);
+  assert.equal(present, true);
+  remove = true;
+  assert.equal(await vault.apply_local(file.path, "original", { data: null }), true);
+  assert.deepEqual(seen, [file, file]);
 });
 
 

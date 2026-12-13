@@ -4,6 +4,7 @@ import { from_base64, hash_bytes, to_base64 } from "./crypto";
 import { read_policy } from "./sync_policy";
 import { SyncPolicy } from "./sync_types";
 import { check_transport } from "./network_policy";
+import { is_relative_path } from "./path_map";
 
 const SETUP_PREFIX = "syncio://setup/v2/";
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -29,7 +30,7 @@ export function read_setup(value: unknown, check_expiry = false): SetupData {
     throw new Error("Invalid vault context");
   }
   for (const id of [...policy.plugins, ...policy.themes]) {
-    if (!id || id.length > 255 || /[\\/\x00-\x1f]/.test(id) || id === "." || id === "..") {
+    if (id.length > 255 || id.includes("/") || !is_relative_path(id)) {
       throw new Error("Invalid sync settings");
     }
   }

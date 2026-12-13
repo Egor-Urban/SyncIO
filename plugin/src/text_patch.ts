@@ -1,6 +1,7 @@
 // ./plugin/src/text_patch.ts
 
 import { diffArrays } from "diff";
+import { as_record, is_list, is_natural } from "./validation";
 
 
 
@@ -45,8 +46,8 @@ export function make_patch(base: string, result: string): LineEdit[] {
 }
 
 
-export function apply_patch(base: string, edits: LineEdit[]): string {
-  if (!Array.isArray(edits) || edits.length > 10000) {
+export function apply_patch(base: string, edits: unknown): string {
+  if (!is_list(edits) || edits.length > 10000) {
     throw new Error("Invalid patch");
   }
   const lines = base.split("\n");
@@ -60,8 +61,10 @@ export function apply_patch(base: string, edits: LineEdit[]): string {
     }
     result.push(line);
   };
-  for (const edit of edits) {
-    if (!edit || !Number.isInteger(edit.at) || !Number.isInteger(edit.remove) || edit.at < position || edit.remove < 0 || edit.at + edit.remove > lines.length || !Array.isArray(edit.insert) || !edit.insert.every((line) => typeof line === "string")) {
+  for (const value of edits) {
+    const edit = as_record(value);
+    if (!is_natural(edit?.at) || !is_natural(edit.remove) || edit.at < position || edit.at + edit.remove > lines.length ||
+      !is_list(edit.insert) || !edit.insert.every((line) => typeof line === "string")) {
       throw new Error("Invalid patch");
     }
     while (position < edit.at) {

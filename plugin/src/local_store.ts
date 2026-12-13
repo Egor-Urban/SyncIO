@@ -1,5 +1,11 @@
 // ./plugin/src/local_store.ts
 
+import { null_record } from "./validation";
+
+
+function storage_error(error: DOMException | null): Error {
+  return new Error(error?.message || "Local storage operation failed");
+}
 
 
 function prefix_range(prefix: string): IDBKeyRange | undefined {
@@ -22,7 +28,7 @@ export class LocalStore {
       const request = indexedDB.open("syncio-" + name, 1);
       request.onupgradeneeded = () => request.result.createObjectStore("state");
       request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+      request.onerror = () => reject(storage_error(request.error));
     });
   }
 
@@ -34,9 +40,9 @@ export class LocalStore {
 
     return new Promise((resolve, reject) => {
       const transaction = this.db!.transaction("state", "readonly");
-      const request = transaction.objectStore("state").get(key);
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+      const request: IDBRequest<unknown> = transaction.objectStore("state").get(key);
+      request.onsuccess = () => resolve(request.result as T | undefined);
+      request.onerror = () => reject(storage_error(request.error));
     });
   }
 
@@ -47,22 +53,23 @@ export class LocalStore {
     }
 
     return new Promise((resolve, reject) => {
-      const result: Record<string, T> = Object.create(null);
+      const result = null_record<T>();
       const transaction = this.db!.transaction("state", "readonly");
       const request = transaction.objectStore("state").openCursor(prefix_range(prefix));
       request.onsuccess = () => {
         const cursor = request.result;
         if (cursor) {
-          const key = String(cursor.key);
-          if (key.startsWith(prefix) && cursor.value) {
-            result[key.slice(prefix.length)] = cursor.value;
+          const key = cursor.key;
+          const value: unknown = cursor.value;
+          if (typeof key === "string" && key.startsWith(prefix) && value) {
+            result[key.slice(prefix.length)] = value as T;
           }
           cursor.continue();
         }
       };
       transaction.oncomplete = () => resolve(result);
-      transaction.onabort = () => reject(transaction.error);
-      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(storage_error(transaction.error));
+      transaction.onerror = () => reject(storage_error(transaction.error));
     });
   }
 
@@ -84,8 +91,8 @@ export class LocalStore {
         state.put(value, key);
       }
       transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
-      transaction.onabort = () => reject(transaction.error);
+      transaction.onerror = () => reject(storage_error(transaction.error));
+      transaction.onabort = () => reject(storage_error(transaction.error));
     });
   }
 
@@ -101,8 +108,8 @@ export class LocalStore {
         transaction.objectStore("state").delete(key);
       }
       transaction.oncomplete = () => resolve();
-      transaction.onabort = () => reject(transaction.error);
-      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(storage_error(transaction.error));
+      transaction.onerror = () => reject(storage_error(transaction.error));
     });
   }
 
@@ -119,8 +126,8 @@ export class LocalStore {
       objects.onsuccess = () => {
         const cursor = objects.result;
         if (cursor) {
-          const key = String(cursor.key);
-          if (key.startsWith("object-") && !keep_objects.has(key.slice(7))) {
+          const key = cursor.key;
+          if (typeof key === "string" && key.startsWith("object-") && !keep_objects.has(key.slice(7))) {
             store.delete(cursor.primaryKey);
           }
           cursor.continue();
@@ -130,18 +137,21 @@ export class LocalStore {
       ages.onsuccess = () => {
         const cursor = ages.result;
         if (cursor) {
-          const key = String(cursor.key);
-          const id = key.slice(13);
-          if (key.startsWith("download-age:") && !keep_blocks.has(id) && cursor.value < Date.now() - 86400000) {
-            store.delete("download-" + id);
-            cursor.delete();
+          const key = cursor.key;
+          const age: unknown = cursor.value;
+          if (typeof key === "string" && key.startsWith("download-age:") && typeof age === "number" && age < Date.now() - 86400000) {
+            const id = key.slice(13);
+            if (!keep_blocks.has(id)) {
+              store.delete("download-" + id);
+              cursor.delete();
+            }
           }
           cursor.continue();
         }
       };
       transaction.oncomplete = () => resolve();
-      transaction.onabort = () => reject(transaction.error);
-      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(storage_error(transaction.error));
+      transaction.onerror = () => reject(storage_error(transaction.error));
     });
   }
 

@@ -5,6 +5,9 @@ import { Platform, Plugin, requestUrl, RequestUrlResponse } from "obsidian";
 import { load_secret_ref } from "./secret_store";
 import { hash_bytes } from "./crypto";
 import { check_transport } from "./network_policy";
+import { as_record } from "./validation";
+
+type ServerResponse = Omit<RequestUrlResponse, "json"> & { readonly json: unknown };
 
 
 
@@ -43,19 +46,19 @@ export class Connection {
 
 
   async load(): Promise<void> {
-    const saved = await this.plugin.loadData();
-    this.protocol = saved?.protocol ?? "http";
-    this.server_ip = saved?.server_ip ?? this.server_ip;
-    this.server_port = saved?.server_port ?? this.server_port;
-    this.context_scope = saved?.context_scope ?? "";
-    this.context_hash = saved?.context_hash ?? "";
+    const saved = as_record(await this.plugin.loadData());
+    this.protocol = saved?.protocol === "https" ? "https" : "http";
+    this.server_ip = typeof saved?.server_ip === "string" ? saved.server_ip : "";
+    this.server_port = typeof saved?.server_port === "string" ? saved.server_port : "";
+    this.context_scope = typeof saved?.context_scope === "string" ? saved.context_scope : "";
+    this.context_hash = typeof saved?.context_hash === "string" ? saved.context_hash : "";
     this.context_encryption = saved?.context_encryption === true;
-    this.client_id = saved?.client_id ?? "";
-    if (typeof this.client_id !== "string" || !/^[a-f0-9-]{36}$/.test(this.client_id)) {
+    this.client_id = typeof saved?.client_id === "string" ? saved.client_id : "";
+    if (!/^[a-f0-9-]{36}$/.test(this.client_id)) {
       this.client_id = crypto.randomUUID();
       await this.save_local({ client_id: this.client_id });
     }
-    this.secure_origin = saved?.secure_origin ?? "";
+    this.secure_origin = typeof saved?.secure_origin === "string" ? saved.secure_origin : "";
     if (!this.secure_origin && this.protocol === "https") {
       try {
         this.secure_origin = this.base_url();
@@ -92,7 +95,7 @@ export class Connection {
 
   async save_local(fields: Record<string, unknown>): Promise<void> {
     this.save_queue = this.save_queue.catch(() => {}).then(async () => {
-      const current = await this.plugin.loadData() ?? {};
+      const current = as_record(await this.plugin.loadData());
       await this.plugin.saveData({ ...current, ...fields });
     });
     await this.save_queue;
@@ -153,11 +156,11 @@ export class Connection {
   }
 
 
-  async send(options: Parameters<typeof requestUrl>[0], timeout_ms = 30000): Promise<RequestUrlResponse> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+  async send(options: Parameters<typeof requestUrl>[0], timeout_ms = 30000): Promise<ServerResponse> {
+    let timer: number | undefined;
     try {
       const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Server did not answer")), timeout_ms);
+        timer = window.setTimeout(() => reject(new Error("Server did not answer")), timeout_ms);
       });
 
       if (typeof options === "string") {
@@ -177,7 +180,7 @@ export class Connection {
 
       return response;
     } finally {
-      clearTimeout(timer);
+      window.clearTimeout(timer);
     }
   }
 
@@ -187,7 +190,7 @@ export class Connection {
   }
 
 
-  async request(method: string, path: string, data?: unknown, expected_generation = this.generation): Promise<RequestUrlResponse> {
+  async request(method: string, path: string, data?: unknown, expected_generation = this.generation): Promise<ServerResponse> {
     if (expected_generation !== this.generation) {
       throw new Error("Connection settings changed");
     }
@@ -363,12 +366,13 @@ export class Connection {
       if (!token) {
         const body = JSON.stringify({ secret, password });
         const response = await this.send({ url: base_url + "/session", method: "POST", contentType: "application/json", body, throw: false });
-        if (response.status !== 200 || typeof response.json.token !== "string" || !response.json.token || !Number.isFinite(response.json.expires_at)) {
+        const login = response.status === 200 ? as_record(response.json) : undefined;
+        if (typeof login?.token !== "string" || !login.token || typeof login.expires_at !== "number" || !Number.isFinite(login.expires_at)) {
           throw new Error("Unable to connect");
         }
 
-        token = response.json.token;
-        expires_at = response.json.expires_at * 1000;
+        token = login.token;
+        expires_at = login.expires_at * 1000;
         if (expires_at <= Date.now()) {
           throw new Error("Session has expired");
         }
@@ -376,13 +380,14 @@ export class Connection {
         session = await this.send({ url: base_url + "/session", method: "GET", headers: { Authorization: `Bearer ${token}` }, throw: false });
       }
 
-      if (session?.status !== 200 || typeof session.json.initialized !== "boolean") {
+      const info = session?.status === 200 ? as_record(session.json) : undefined;
+      if (typeof info?.initialized !== "boolean") {
         throw new Error("Unable to connect");
       }
-      if (session.json.data_context != null && (typeof session.json.data_context !== "string" || !session.json.data_context || session.json.data_context.length > 512)) {
+      if (info.data_context != null && (typeof info.data_context !== "string" || !info.data_context || info.data_context.length > 512)) {
         throw new Error("Invalid vault context");
       }
-      const context = session.json.data_context ?? secret;
+      const context = info.data_context ?? secret;
       const context_hash = await hash_bytes(new TextEncoder().encode(context));
       const secret_hash = await hash_bytes(new TextEncoder().encode(secret));
       const context_scope = new URL(base_url).host + "/" + secret_hash;
@@ -390,10 +395,10 @@ export class Connection {
       if (same_scope && this.context_hash && this.context_hash !== context_hash) {
         throw new Error("Server data context changed");
       }
-      if (same_scope && this.context_encryption && session.json.initialized && session.json.encryption !== true) {
+      if (same_scope && this.context_encryption && info.initialized && info.encryption !== true) {
         throw new Error("Server encryption changed");
       }
-      const context_encryption = same_scope && this.context_encryption || session.json.encryption === true;
+      const context_encryption = same_scope && this.context_encryption || info.encryption === true;
       if (generation !== this.generation || this.stopped) {
         return;
       }
@@ -405,7 +410,7 @@ export class Connection {
       }
 
       if (generation === this.generation && !this.stopped) {
-        this.data_context = session.json.data_context ?? "";
+        this.data_context = info.data_context ?? "";
         this.token = token;
         this.expires_at = expires_at;
         this.retry_at = Date.now() + 30000;

@@ -4,6 +4,7 @@ import { Connection } from "./connection";
 import { from_base64, hash_bytes, to_base64, VaultCrypto } from "./crypto";
 import { LocalStore } from "./local_store";
 import { BlockInfo, MAX_FILE_SIZE } from "./sync_types";
+import { as_record, is_list } from "./validation";
 
 const MIN_BLOCK = 256 * 1024;
 const MAX_BLOCK = 2 * 1024 * 1024;
@@ -31,7 +32,7 @@ export async function* block_ranges(bytes: Uint8Array): AsyncGenerator<{ start: 
       hash = 0;
     }
     if (index && index % MIN_BLOCK === 0) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
     }
   }
   if (start < bytes.length) {
@@ -66,7 +67,7 @@ export class BlockTransfer {
 
 
   private async yield_control(): Promise<void> {
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
     await this.on_progress?.();
   }
 
@@ -87,10 +88,14 @@ export class BlockTransfer {
     const ids = prepared.flatMap((item) => item.block ? [item.block.id] : []);
     for (let offset = 0; offset < ids.length; offset += 512) {
       const response = await this.connection.request("POST", "/chunks/check", { ids: ids.slice(offset, offset + 512), epoch: this.epoch }, this.version);
-      if (response.status !== 200 || !Array.isArray(response.json.ids)) {
+      const found = response.status === 200 ? as_record(response.json)?.ids : undefined;
+      if (!is_list(found)) {
         throw new Error("Unable to check uploaded blocks");
       }
-      for (const id of response.json.ids) {
+      for (const id of found) {
+        if (typeof id !== "string") {
+          throw new Error("Invalid uploaded block ID");
+        }
         present.add(id);
       }
     }
@@ -144,7 +149,8 @@ export class BlockTransfer {
           throw new Error("Unable to download a block");
         }
 
-        encrypted = response.json.data;
+        const data = as_record(response.json)?.data;
+        encrypted = typeof data === "string" ? data : undefined;
       }
       if (typeof encrypted !== "string" || await hash_bytes(new TextEncoder().encode(encrypted)) !== block.id) {
         await this.store.remove(["download-" + block.id]);

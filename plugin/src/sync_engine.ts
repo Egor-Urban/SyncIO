@@ -1,6 +1,6 @@
 // ./plugin/src/sync_engine.ts
 
-import { Notice, Plugin } from "obsidian";
+import { Plugin } from "obsidian";
 
 import { Connection } from "./connection";
 import { decode_text, from_base64, hash_bytes, to_base64, VaultCrypto } from "./crypto";
@@ -14,6 +14,10 @@ import { encryption_key_id, read_encryption_key } from "./secret_store";
 import { ask_key } from "./key_modal";
 import { read_policy } from "./sync_policy";
 import { merge_result } from "./text_patch";
+import { read_changes, read_settings, read_slot, read_snapshot } from "./server_data";
+import { as_record, is_list, null_record } from "./validation";
+
+type FileEdit = { data: string | null; mtime: number };
 
 const DEFAULT_POLICY: SyncPolicy = { plugins: [], themes: [], configs: false, plugins_enabled: false, themes_enabled: false };
 
@@ -58,7 +62,7 @@ export class SyncEngine {
   private store = new LocalStore();
   private queue = new ChangeQueue(this.store);
   private local_paths = new Set<string>();
-  private remote_states: Record<string, FileState> = Object.create(null);
+  private remote_states = null_record<FileState>();
   private incoming = new Map<string, string>();
   private scan_at = 0;
   private remote_dirty = true;
@@ -79,8 +83,8 @@ export class SyncEngine {
   private busy = false;
   private namespace = "";
   private connection_version = -1;
-  private baselines: Record<string, FileState> = Object.create(null);
-  private heads: Record<string, string> = Object.create(null);
+  private baselines = null_record<FileState>();
+  private heads = null_record<string>();
   private cursor = 0;
   private settings_revision = 0;
   private socket: WebSocket | null = null;
@@ -100,7 +104,7 @@ export class SyncEngine {
   private files: VaultFiles;
   private paths: PathMap;
   private codec: FileCodec;
-  private edits: Record<string, { data: string | null; mtime: number }> = Object.create(null);
+  private edits = null_record<FileEdit>();
 
 
   constructor(plugin: Plugin, connection: Connection) {
@@ -169,31 +173,31 @@ export class SyncEngine {
       await this.store.open(namespace);
       await this.queue.load();
       this.local_paths.clear();
-      this.remote_states = Object.create(null);
+      this.remote_states = null_record<FileState>();
       this.incoming.clear();
       this.scan_at = 0;
       this.remote_dirty = true;
-      this.paths.load(await this.store.get("aliases") ?? Object.create(null));
-      this.baselines = Object.assign(Object.create(null), await this.store.get("baselines") ?? {});
+      this.paths.load(await this.store.get<Record<string, string>>("aliases") ?? {});
+      this.baselines = null_record(await this.store.get<Record<string, FileState>>("baselines"));
       for (const [path, state] of Object.entries(this.baselines)) {
         this.baselines[path] = compact_state(state);
       }
       const saved_baselines = await this.store.entries<FileState>("baseline-");
       this.baselines = Object.assign(this.baselines, saved_baselines);
       if (await this.store.get("baselines")) {
-        const migrated: Record<string, FileState> = Object.create(null);
+        const migrated = null_record<FileState>();
         for (const [path, state] of Object.entries(this.baselines)) {
           migrated["baseline-" + path] = compact_state(state);
         }
         await this.store.set_many(migrated);
         await this.store.remove(["baselines"]);
       }
-      this.heads = Object.assign(Object.create(null), await this.store.get("heads") ?? {});
+      this.heads = null_record(await this.store.get<Record<string, string>>("heads"));
       this.cursor = await this.store.get("cursor") ?? 0;
       this.settings_revision = 0;
-      this.edits = Object.assign(Object.create(null), await this.store.get("edits") ?? {});
+      this.edits = null_record(await this.store.get<Record<string, FileEdit>>("edits"));
       this.renames = await this.store.get("renames") ?? [];
-      const local = await this.plugin.loadData();
+      const local = as_record(await this.plugin.loadData());
       this.policy = read_policy(await this.store.get("policy") ?? local?.draft_policy ?? DEFAULT_POLICY);
     }
     const trusted = await this.store.get<SlotInfo>("identity");
@@ -204,7 +208,7 @@ export class SyncEngine {
       throw new Error("Unable to connect");
     }
 
-    const info = response.json as SlotInfo;
+    const info = read_slot(response.json);
     if (info.initialized && this.connection.encryption_required() && !info.encryption) {
       throw new Error("Server vault settings changed. Sync was stopped.");
     }
@@ -291,10 +295,11 @@ export class SyncEngine {
           throw new Error("Unable to set up the vault");
         }
 
-        if (!response.json.initialized || response.json.encryption !== use_encryption || response.json.vault_name !== this.plugin.app.vault.getName()) {
+        const info = read_slot(response.json);
+        if (!info.initialized || info.encryption !== use_encryption || info.vault_name !== this.plugin.app.vault.getName()) {
           throw new Error("Server setup response is not valid");
         }
-        this.info = response.json;
+        this.info = info;
       }
 
       this.cipher = new VaultCrypto();
@@ -374,17 +379,18 @@ export class SyncEngine {
     } catch (error) {
       const message = error instanceof Error ? error.message : "Waiting for connection";
       const blocked = this.mode_changed || this.connection_version !== this.connection.get_version() || message.startsWith("Server vault settings changed") || message.startsWith("Open the vault named") || message.startsWith("Server change log was reset") || message === "Connection settings changed";
-      if (!blocked && this.namespace && this.info && await this.store.get("started")) {
+      const info = this.info;
+      if (!blocked && this.namespace && info && await this.store.get("started")) {
         try {
           this.cipher = new VaultCrypto();
-          this.codec = new FileCodec(this.connection, this.store, this.cipher, this.info!.epoch ?? 0, this.info!.protocol ?? 1);
-          if (this.info.encryption) {
+          this.codec = new FileCodec(this.connection, this.store, this.cipher, info.epoch ?? 0, info.protocol ?? 1);
+          if (info.encryption) {
             const key = read_encryption_key(this.plugin.app, this.namespace);
-            if (!key || !this.info.crypto) {
+            if (!key || !info.crypto) {
               throw new Error("Enter the encryption key");
             }
 
-            await this.cipher.verify(key, this.info.crypto);
+            await this.cipher.verify(key, info.crypto);
           }
           if (!this.stopped) {
             this.running = true;
@@ -420,9 +426,9 @@ export class SyncEngine {
 
 
   private async reset_mode(info: SlotInfo): Promise<void> {
-    const baselines = Object.create(null);
-    const heads = Object.create(null);
-    const edits = Object.create(null);
+    const baselines = null_record<FileState>();
+    const heads = null_record<string>();
+    const edits = null_record<FileEdit>();
     await this.store.remove(Object.keys(this.baselines).map((path) => "baseline-" + path));
     await this.store.set_many({ identity: info, baselines, heads, edits, cursor: 0, pending: null, renames: [], started: true });
     this.baselines = baselines;
@@ -433,7 +439,7 @@ export class SyncEngine {
     this.settings_revision = 0;
     this.mode_changed = false;
     this.files.reads.clear();
-    this.remote_states = Object.create(null);
+    this.remote_states = null_record<FileState>();
     this.incoming.clear();
     this.scan_at = 0;
   }
@@ -455,14 +461,14 @@ export class SyncEngine {
         throw new Error("Check the vault settings first");
       }
       const current = await this.request("GET", "/settings");
-      if (current.status !== 200 || !Number.isInteger(current.json.revision)) {
+      if (current.status !== 200) {
         throw new Error("Unable to read sync settings");
       }
-      if (current.json.data) {
-        const plain = await new VaultCrypto().unpack(current.json.data.policy, "sync-policy-v1");
+      const { revision: settings_revision, policy } = read_settings(current.json);
+      if (policy !== undefined) {
+        const plain = await new VaultCrypto().unpack(policy, "sync-policy-v1");
         this.policy = read_policy(JSON.parse(plain));
       }
-      const settings_revision = current.json.revision;
       if ((await this.files.scan()).length > 0) {
         throw new Error("Remove all synced files from this device first");
       }
@@ -493,16 +499,16 @@ export class SyncEngine {
         throw new Error("Server vault is not empty or its settings changed");
       }
 
-      const info = response.json as SlotInfo;
+      const info = read_slot(response.json);
       if (!info.encryption || info.epoch !== epoch + 1 || info.vault_name !== this.info.vault_name || !info.crypto) {
         throw new Error("Vault settings changed");
       }
 
       this.info = info;
-      await cipher.verify(key, this.info!.crypto!);
+      await cipher.verify(key, info.crypto);
       this.cipher = cipher;
-      this.codec = new FileCodec(this.connection, this.store, cipher, this.info!.epoch ?? 0, this.info!.protocol ?? 1);
-      await this.reset_mode(this.info!);
+      this.codec = new FileCodec(this.connection, this.store, cipher, info.epoch, info.protocol ?? 1);
+      await this.reset_mode(info);
       enabled = true;
       this.running = true;
       this.set_status("Encryption is on");
@@ -714,12 +720,9 @@ export class SyncEngine {
       throw new Error("Unable to read sync settings");
     }
 
-    const revision = response.json.revision;
-    if (!Number.isInteger(revision) || revision < 0) {
-      throw new Error("Invalid settings revision");
-    }
-    if (response.json.data) {
-      const policy = read_policy(JSON.parse(await this.cipher.unpack(response.json.data.policy, "sync-policy-v1")));
+    const { revision, policy: packed_policy } = read_settings(response.json);
+    if (packed_policy !== undefined) {
+      const policy = read_policy(JSON.parse(await this.cipher.unpack(packed_policy, "sync-policy-v1")));
       if (revision < this.settings_revision) {
         return;
       }
@@ -759,7 +762,7 @@ export class SyncEngine {
       throw new Error("Sync settings changed. Try again.");
     }
 
-    this.settings_revision = response.json.revision;
+    this.settings_revision = read_settings(response.json).revision;
     this.policy = policy;
     await this.store.set("policy", policy);
     this.changed();
@@ -1096,29 +1099,27 @@ export class SyncEngine {
 
 
   private async restore_snapshot(): Promise<void> {
-    const heads: Record<string, string> = Object.create(null);
+    const heads = null_record<string>();
     let after = "";
     let cursor = 0;
     const visited = new Set<string>();
     while (true) {
       const response = await this.request("GET", "/snapshot?after=" + encodeURIComponent(after));
-      if (response.status !== 200 || !Array.isArray(response.json.entries) || !Number.isSafeInteger(response.json.cursor)) {
+      if (response.status !== 200) {
         throw new Error("Unable to read the server snapshot");
       }
+      const snapshot = read_snapshot(response.json);
       if (!after) {
-        cursor = response.json.cursor;
+        cursor = snapshot.cursor;
       }
-      for (const entry of response.json.entries) {
-        if (typeof entry.path !== "string" || typeof entry.revision !== "string") {
-          throw new Error("Invalid server snapshot");
-        }
+      for (const entry of snapshot.entries) {
         heads[entry.path] = entry.revision;
       }
-      const next = response.json.next;
+      const next = snapshot.next;
       if (!next) {
         break;
       }
-      if (typeof next !== "string" || next === after || visited.has(next)) {
+      if (next === after || visited.has(next)) {
         throw new Error("Invalid server snapshot");
       }
       visited.add(next);
@@ -1127,7 +1128,7 @@ export class SyncEngine {
     await this.store.set_many({ heads, cursor });
     this.heads = heads;
     this.cursor = cursor;
-    this.remote_states = Object.create(null);
+    this.remote_states = null_record<FileState>();
     this.incoming.clear();
     this.scan_at = 0;
   }
@@ -1149,20 +1150,19 @@ export class SyncEngine {
           let more = true;
           while (more) {
             const response = await this.request("GET", "/changes?after=" + this.cursor);
-            if (response.status !== 200 || !Array.isArray(response.json)) {
+            const values = response.status === 200 ? response.json : undefined;
+            if (!is_list(values)) {
               this.remote_dirty = true;
 
               return;
             }
-            for (const change of response.json) {
-              if (!Number.isSafeInteger(change.cursor) || change.cursor <= this.cursor || typeof change.path !== "string" || typeof change.revision !== "string") {
-                throw new Error("Invalid change log");
-              }
+            const page = read_changes(values, this.cursor);
+            for (const change of page) {
               this.heads[change.path] = change.revision;
               this.cursor = change.cursor;
               changes.push(change);
             }
-            more = response.json.length === 500;
+            more = page.length === 500;
           }
           if (changes.length) {
             await this.store.set_many({ heads: this.heads, cursor: this.cursor });
@@ -1364,15 +1364,13 @@ export class SyncEngine {
           if (response.status === 409) {
             throw new Error("Server change log was reset. Sync needs a check.");
           }
-          if (response.status !== 200 || !Array.isArray(response.json)) {
+          const values = response.status === 200 ? response.json : undefined;
+          if (!is_list(values)) {
             throw new Error("Unable to read changes");
           }
 
-          const changes = response.json as { cursor: number; path: string; revision: string }[];
+          const changes = read_changes(values, this.cursor);
           for (const change of changes) {
-            if (!Number.isSafeInteger(change.cursor) || change.cursor <= this.cursor || typeof change.path !== "string" || typeof change.revision !== "string") {
-              throw new Error("Invalid change log");
-            }
             this.heads[change.path] = change.revision;
             this.cursor = change.cursor;
           }

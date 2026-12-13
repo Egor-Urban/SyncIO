@@ -1,16 +1,17 @@
 // ./plugin/src/change_queue.ts
 
 import { LocalStore } from "./local_store";
+import { null_record } from "./validation";
 
 
 
 export class ChangeQueue {
   private store: LocalStore;
-  private entries: Record<string, number> = Object.create(null);
-  private times: Record<string, number> = Object.create(null);
+  private entries = null_record<number>();
+  private times = null_record<number>();
   private ready = false;
   private writes = Promise.resolve();
-  private failure: unknown = null;
+  private failure: Error | null = null;
   private clock = 0;
   private scheduled = false;
 
@@ -23,8 +24,8 @@ export class ChangeQueue {
   async load(): Promise<void> {
     const saved = await this.store.get<Record<string, number>>("change-queue") ?? {};
     const times = await this.store.get<Record<string, number>>("change-times") ?? {};
-    this.entries = Object.assign(Object.create(null), saved, this.entries);
-    this.times = Object.assign(Object.create(null), times, this.times);
+    this.entries = Object.assign(null_record(saved), this.entries);
+    this.times = Object.assign(null_record(times), this.times);
     this.clock = 0;
     for (const version of Object.values(this.entries)) {
       this.clock = Math.max(this.clock, version);
@@ -73,7 +74,7 @@ export class ChangeQueue {
         await this.store.set_many({ "change-queue": entries, "change-times": times });
         this.failure = null;
       } catch (error) {
-        this.failure = error;
+        this.failure = error instanceof Error ? error : new Error(String(error));
       }
     });
   }
@@ -98,8 +99,8 @@ export class ChangeQueue {
   async reset(): Promise<void> {
     await this.flush();
     this.ready = false;
-    this.entries = Object.create(null);
-    this.times = Object.create(null);
+    this.entries = null_record<number>();
+    this.times = null_record<number>();
   }
 
 

@@ -3,11 +3,26 @@
 import { DataAdapter } from "obsidian";
 
 import { hash_bytes } from "./crypto";
+import { null_record } from "./validation";
 
 
 
 export function is_relative_path(path: string): boolean {
-  return !!path && !path.startsWith("/") && !path.includes("\\") && !/[\x00-\x1f]/.test(path) && !path.split("/").some((part) => !part || part === "." || part === "..");
+  return !path.includes("\\") && path.split("/").every(is_path_segment);
+}
+
+
+export function is_path_segment(value: string): boolean {
+  if (!value || value === "." || value === "..") {
+    return false;
+  }
+  for (let index = 0; index < value.length; index++) {
+    if (value.charCodeAt(index) < 32) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 
@@ -34,7 +49,7 @@ export class PathConflictError extends Error {}
 export class PathMap {
   private adapter: DataAdapter;
   private save: (aliases: Record<string, string>) => Promise<void>;
-  private aliases: Record<string, string> = Object.create(null);
+  private aliases = null_record<string>();
   private reserved = new Set<string>();
 
 
@@ -57,7 +72,7 @@ export class PathMap {
 
       used.add(physical);
     }
-    this.aliases = Object.assign(Object.create(null), value);
+    this.aliases = null_record(value);
     this.reserved.clear();
   }
 
@@ -170,7 +185,8 @@ export class PathMap {
           }
           count++;
         }
-        const aliases = Object.assign(Object.create(null), this.aliases, { [logical]: candidate });
+        const aliases = null_record(this.aliases);
+        aliases[logical] = candidate;
         await this.save(aliases);
         this.aliases = aliases;
       }
@@ -184,7 +200,7 @@ export class PathMap {
   async renamed(old_path: string, new_path: string): Promise<{ old_path: string; new_path: string }> {
     const old_logical = this.to_remote(old_path);
     const new_logical = this.to_remote(new_path);
-    const aliases: Record<string, string> = Object.create(null);
+    const aliases = null_record<string>();
     for (const [logical, physical] of Object.entries(this.aliases)) {
       if (physical === old_path || physical.startsWith(old_path + "/")) {
         const key = new_logical + logical.slice(old_logical.length);

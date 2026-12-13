@@ -34,7 +34,7 @@ export class KeyModal extends Modal {
 
 
   onOpen(): void {
-    this.contentEl.createEl("h2", { text: this.confirm ? "Set encryption key" : "Encryption key is needed" });
+    this.setTitle(this.confirm ? "Set encryption key" : "Encryption key is needed");
     new Setting(this.contentEl).setName("Encryption key").addText((input) => {
       input.inputEl.type = "password";
       input.onChange((value) => { this.key = value; });

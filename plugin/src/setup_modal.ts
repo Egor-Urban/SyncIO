@@ -26,7 +26,7 @@ export class SetupModal extends Modal {
 
   onOpen(): void {
     this.contentEl.addClass("syncio-setup-modal");
-    this.contentEl.createEl("h2", { text: "Import settings" });
+    this.setTitle("Import settings");
     this.contentEl.createEl("p", { text: "Paste a setup link from your other device and enter its code. This replaces this device's SyncIO connection and starts sync." });
     new Setting(this.contentEl).setName("Setup link").addTextArea((input) => {
       input.inputEl.maxLength = 65000;

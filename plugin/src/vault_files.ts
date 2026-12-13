@@ -1,9 +1,9 @@
 // ./plugin/src/vault_files.ts
 
-import { MarkdownView, Plugin, TFile } from "obsidian";
+import { MarkdownView, Plugin, TFile, type TAbstractFile } from "obsidian";
 
 import { from_base64, to_base64 } from "./crypto";
-import { PathMap, PathConflictError } from "./path_map";
+import { is_relative_path, PathMap, PathConflictError } from "./path_map";
 import { is_syncio_plugin } from "./sync_policy";
 import { FileState, FOLDER_DATA, MAX_FILE_SIZE, SyncPolicy } from "./sync_types";
 
@@ -29,7 +29,7 @@ export class VaultFiles {
 
 
   allowed(path: string): boolean {
-    if (!path || path.startsWith("/") || path.includes("\\") || /[\x00-\x1f]/.test(path) || path.split("/").some((part) => !part || part === "." || part === "..")) {
+    if (!is_relative_path(path)) {
       return false;
     }
 
@@ -200,7 +200,7 @@ export class VaultFiles {
 
 
   async apply_local(path: string, before: string | null, state: FileState): Promise<boolean> {
-    if (!this.allowed(path) || path.split("/").some((part) => part === ".." || part === "." || !part) || path.includes("\\") || path.startsWith("/")) {
+    if (!this.allowed(path)) {
       throw new Error("Invalid local path");
     }
 
@@ -244,10 +244,8 @@ export class VaultFiles {
 
       if (current.data === FOLDER_DATA) {
         await this.remove_folder(path, logical);
-      } else if (file instanceof TFile) {
-        await vault.trash(file, false);
-      } else if (current) {
-        await vault.adapter.remove(path);
+      } else {
+        await this.trash_path(path, file);
       }
 
       return true;
@@ -258,11 +256,7 @@ export class VaultFiles {
       await this.remove_folder(path, logical);
       replaced = true;
     } else if (current && current.data !== FOLDER_DATA && state.data === FOLDER_DATA) {
-      if (file) {
-        await vault.trash(file, false);
-      } else {
-        await vault.adapter.remove(path);
-      }
+      await this.trash_path(path, file);
       replaced = true;
     }
 
@@ -387,6 +381,20 @@ export class VaultFiles {
       throw new FileChangedError("Folder changed");
     }
 
-    await vault.adapter.trashLocal(path);
+    const folder = vault.getFolderByPath(path);
+    await this.trash_path(path, folder?.path === path ? folder : null);
+  }
+
+
+  private async trash_path(path: string, entry: TAbstractFile | null): Promise<void> {
+    const { vault, fileManager } = this.plugin.app;
+    if (entry) {
+      const removed = await fileManager.trashFile(entry);
+      if (!removed && await vault.adapter.exists(path)) {
+        throw new FileChangedError("Unable to move file or folder to trash");
+      }
+    } else {
+      await vault.adapter.trashLocal(path);
+    }
   }
 }
