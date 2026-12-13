@@ -1,6 +1,6 @@
 # ./server/main.py
 
-# Version: 0.2.0
+# Version: 0.2.1
 # Project: SyncIO
 # License: MIT
 # Developer: Egor Urban
@@ -18,6 +18,7 @@ if __package__ in (None, ""):
 from server.api.auth import router as auth_router
 from server.api.sync import router as sync_router
 from server.config import load_config
+from server.core.console import run_console
 from server.core.logging import lifespan
 from server.core.request_limits import RequestLimits
 
@@ -55,8 +56,19 @@ def main():
         "ws_max_queue": 4,
         "ssl_certfile": cert_path,
         "ssl_keyfile": key_path,
+        "timeout_graceful_shutdown": 10,
     }
-    uvicorn.run(app, **options)
+    try:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            run_console(app, options)
+        else:
+            uvicorn.run(app, **options)
+    except (OSError, RuntimeError) as error:
+        print(f"Server stopped: {error}", file=sys.stderr)
+
+        return 1
+
+    return 0
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
