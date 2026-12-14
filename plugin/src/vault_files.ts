@@ -5,6 +5,8 @@ import { MarkdownView, Plugin, TFile, type TAbstractFile } from "obsidian";
 import { from_base64, to_base64 } from "./crypto";
 import { is_relative_path, PathMap, PathConflictError } from "./path_map";
 import { is_syncio_plugin } from "./sync_policy";
+import { is_community_plugin_id, PluginState } from "./plugin_state";
+import { PluginFolders } from "./plugin_folders";
 import { FileState, FOLDER_DATA, MAX_FILE_SIZE, SyncPolicy } from "./sync_types";
 
 
@@ -17,6 +19,8 @@ export class VaultFiles {
   private get_policy: () => SyncPolicy;
   readonly paths: PathMap;
   private can_write: (path: string) => boolean;
+  private plugin_state: PluginState;
+  readonly plugin_folders: PluginFolders;
   reads = new Map<string, { data: string; mtime: number; size: number }>();
 
 
@@ -25,6 +29,8 @@ export class VaultFiles {
     this.get_policy = get_policy;
     this.paths = paths;
     this.can_write = can_write;
+    this.plugin_state = new PluginState(plugin.app.vault);
+    this.plugin_folders = new PluginFolders(plugin.app.vault.adapter, plugin.app.vault.configDir);
   }
 
 
@@ -34,6 +40,10 @@ export class VaultFiles {
     }
 
     const config_dir = this.plugin.app.vault.configDir;
+    const plugin_id = this.plugin_state.id(path);
+    if (plugin_id) {
+      return this.plugin_selected(plugin_id);
+    }
     const own_directory = this.plugin.manifest.dir ?? config_dir + "/plugins/" + this.plugin.manifest.id;
     const name = path.toLowerCase();
     if (name === own_directory.toLowerCase() || name.startsWith(own_directory.toLowerCase() + "/")) {
@@ -47,7 +57,7 @@ export class VaultFiles {
     }
 
     const relative = path.slice(config_dir.length + 1);
-    if (relative === "workspace.json" || relative === "workspace-mobile.json") {
+    if (relative === "workspace.json" || relative === "workspace-mobile.json" || relative.toLowerCase() === "community-plugins.json") {
       return false;
     }
 
@@ -57,13 +67,33 @@ export class VaultFiles {
         return false;
       }
 
-      return this.get_policy().plugins_enabled && this.get_policy().plugins.includes(parts[1]);
+      return this.plugin_selected(parts[1]);
     }
     if (parts[0] === "themes") {
       return this.get_policy().themes_enabled && this.get_policy().themes.includes(parts[1]);
     }
-
+    const owners = this.plugin_folders.owners(path);
+    if (owners) {
+      return [...owners].some((id) => this.plugin_selected(id));
+    }
     return this.get_policy().configs;
+  }
+
+
+  private plugin_selected(id: string): boolean {
+    const policy = this.get_policy();
+    return policy.plugins_enabled && policy.plugins.includes(id);
+  }
+
+
+  is_plugin_state(path: string): boolean {
+    return this.plugin_state.id(path) !== undefined;
+  }
+
+
+  plugin_states(): string[] {
+    const policy = this.get_policy();
+    return policy.plugins_enabled ? policy.plugins.filter(is_community_plugin_id).map((id) => this.plugin_state.path(id)) : [];
   }
 
 
@@ -105,6 +135,10 @@ export class VaultFiles {
 
 
   async read_local(path: string, fresh = false): Promise<{ data: string; mtime: number } | null> {
+    const plugin_id = this.plugin_state.id(path);
+    if (plugin_id) {
+      return this.plugin_selected(plugin_id) ? this.plugin_state.read(plugin_id) : null;
+    }
     const logical = path;
     path = this.paths.to_local(logical);
     const adapter = this.plugin.app.vault.adapter;
@@ -185,7 +219,8 @@ export class VaultFiles {
         const config_dir = this.plugin.app.vault.configDir;
         const logical = this.paths.to_remote(folder);
         const config_root = logical === config_dir || logical === config_dir + "/plugins" || logical === config_dir + "/themes";
-        if (config_root || this.allowed(logical + "/file")) {
+        if (config_root || this.allowed(logical) || this.allowed(logical + "/file") ||
+          this.plugin_folders.has_descendant(logical, (id) => this.plugin_selected(id))) {
           if (!config_root && this.allowed(logical)) {
             result.push(logical);
           }
@@ -202,6 +237,10 @@ export class VaultFiles {
   async apply_local(path: string, before: string | null, state: FileState): Promise<boolean> {
     if (!this.allowed(path)) {
       throw new Error("Invalid local path");
+    }
+    const plugin_id = this.plugin_state.id(path);
+    if (plugin_id) {
+      return this.plugin_state.apply(plugin_id, before, state.data, () => this.allowed(path) && this.can_write(path));
     }
 
     const logical = path;

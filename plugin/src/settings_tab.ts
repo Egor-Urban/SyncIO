@@ -134,6 +134,7 @@ export class SyncIOSettingTab extends PluginSettingTab {
           return [
             {
               name: "Sync " + kind,
+              desc: kind === "plugins" ? "Sync files, settings, and enabled state for selected community plugins." : undefined,
               render: (setting) => {
                 setting.addToggle((toggle) => {
                   toggle.setValue(this.engine.policy[flag]).onChange((value) => this.save_policy({ ...this.engine.policy, [flag]: value }));

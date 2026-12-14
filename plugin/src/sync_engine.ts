@@ -7,6 +7,7 @@ import { decode_text, from_base64, hash_bytes, to_base64, VaultCrypto } from "./
 import { FileCodec } from "./file_codec";
 import { PathMap, PathConflictError } from "./path_map";
 import { FileChangedError, VaultFiles } from "./vault_files";
+import { MAX_PLUGIN_SETTINGS_SIZE } from "./plugin_folders";
 import { LocalStore } from "./local_store";
 import { ChangeQueue } from "./change_queue";
 import { BINARY_DATA, FileObject, FileState, FOLDER_DATA, SlotInfo, SyncPolicy } from "./sync_types";
@@ -170,6 +171,7 @@ export class SyncEngine {
       this.running = false;
       this.socket?.close();
       this.files.reads.clear();
+      this.files.plugin_folders.clear();
       if (this.namespace) {
         await this.queue.reset();
       }
@@ -925,9 +927,13 @@ export class SyncEngine {
     }
 
     const local = await this.files.read_local(path);
+    const plugin_state = this.files.is_plugin_state(path);
+    if (plugin_state && !local) {
+      return; // Apply the activation state only after the plugin files are present.
+    }
     const base = this.baselines[path];
     const local_data = local?.data ?? null;
-    const local_changed = base ? !await matches_state(local_data, base) : local_data !== null;
+    const local_changed = base ? !await matches_state(local_data, base) : !plugin_state && local_data !== null;
     if (!remote) {
       if (local) {
         await this.upload(path, undefined, local.data, local.mtime);
@@ -1051,6 +1057,9 @@ export class SyncEngine {
 
 
   private priority(path: string): number {
+    if (this.files.is_plugin_state(path)) {
+      return 5;
+    }
     const active = this.plugin.app.workspace.getActiveFile?.()?.path;
     const state = this.remote_states[path] ?? this.baselines[path];
     const text = /\.(md|txt|canvas|json|css|js|ts|svg|csv|yaml|yml)$/i.test(path) && !state?.header.binary;
@@ -1272,6 +1281,40 @@ export class SyncEngine {
   }
 
 
+  private async refresh_plugin_folders(): Promise<void> {
+    if (!this.policy.plugins_enabled && !this.policy.configs) {
+      this.files.plugin_folders.clear();
+      return;
+    }
+
+    const settings = [];
+    const remote_paths = [];
+    for (const [path, state] of Object.entries(this.remote_states)) {
+      if (state.data === null) {
+        continue;
+      }
+
+      remote_paths.push(state.header.folder ? path + "/" : path);
+      if (this.files.plugin_folders.is_settings(path) && !state.header.folder &&
+        (state.header.size ?? 0) <= MAX_PLUGIN_SETTINGS_SIZE &&
+        (!state.header.chunks || state.header.size !== undefined)) {
+        await this.load_remote(path);
+        const content = this.remote_states[path].data;
+        if (content !== null && content.length <= Math.ceil(MAX_PLUGIN_SETTINGS_SIZE / 3) * 4) {
+          const text = decode_text(content);
+          if (text !== null) {
+            settings.push({ path, text });
+          }
+        }
+      }
+    }
+
+    if (await this.files.plugin_folders.refresh(settings, remote_paths)) {
+      this.scan_at = 0;
+    }
+  }
+
+
   private async send_small_batch(paths: string[], queued: Record<string, number>): Promise<void> {
     const items: { object: FileObject; state: FileState; source: string | null }[] = [];
     const selected: string[] = [];
@@ -1358,7 +1401,6 @@ export class SyncEngine {
       if (read_remote) {
         await this.load_policy();
       }
-      await this.send_pending();
       if (read_remote) {
         let more = true;
         let restored = false;
@@ -1414,9 +1456,19 @@ export class SyncEngine {
           this.incoming.set(header.path, revision);
         }
       }
+      if (read_remote || Date.now() >= this.scan_at) {
+        await this.refresh_plugin_folders();
+      }
+      await this.send_pending();
       this.accepting_urgent = true;
       const sweep = new Set<string>();
-      if (Date.now() >= this.scan_at) {
+      const scan_due = Date.now() >= this.scan_at;
+      if (scan_due || read_remote) {
+        for (const path of this.files.plugin_states()) {
+          sweep.add(path);
+        }
+      }
+      if (scan_due) {
         const scanned = await this.files.scan();
         for (const path of [...scanned, ...this.local_paths, ...Object.keys(this.baselines)]) {
           sweep.add(path);

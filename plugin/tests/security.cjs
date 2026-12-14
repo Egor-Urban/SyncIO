@@ -15,9 +15,9 @@ for (const name of ["crypto", "setup_data", "network_policy", "text_patch", "blo
   const file = path.join(directory, name + ".cjs");
   esbuild.buildSync({ entryPoints: [path.join(__dirname, "../src/", name + ".ts")], outfile: file, bundle: true, format: "cjs", platform: "node", external: ["obsidian"], loader: { ".svg": "text" } });
   if (name === "vault_files") {
-    const output = { exports: {} };
-    vm.runInNewContext(fs.readFileSync(file, "utf8"), { module: output, require: () => ({ TFile: TestFile }) });
-    modules[name] = output.exports;
+    modules[name] = load_with_obsidian(name, {
+      TFile: TestFile, Platform: { isMobile: true }, requireApiVersion: () => true,
+    });
   } else if (!["connection", "settings_tab", "sync_engine"].includes(name)) {
     modules[name] = require(file);
   }
@@ -28,7 +28,7 @@ after(() => fs.rmSync(directory, { recursive: true, force: true }));
 function load_with_obsidian(name, obsidian) {
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(path.join(directory, name + ".cjs"), "utf8"), {
-    module, require: () => obsidian, TextEncoder, TextDecoder, URL, Error,
+    module, require: () => obsidian, TextEncoder, TextDecoder, URL, Error, atob, btoa,
   });
   return module.exports;
 }
@@ -276,6 +276,143 @@ test("vault sync refuses SyncIO files even if an old policy explicitly includes 
   assert.equal(files.allowed(".obsidian/plugins/SyncIO/main.js"), false);
   assert.equal(files.allowed(".obsidian/plugins/local-syncio/manifest.json"), false);
   assert.equal(files.allowed(".obsidian/plugins/calendar/main.js"), true);
+});
+
+
+test("plugin settings discover arbitrary local and remote asset folders independently of other configs", async () => {
+  const { VaultFiles } = modules.vault_files;
+  const config = ".mobile-config";
+  const first = config + "/plugins/plugin-a";
+  const second = config + "/plugins/plugin-b";
+  const local_assets = config + "/assets/pack-a";
+  const remote_assets = config + "/remote/pack-b";
+  const unselected_assets = local_assets + "/private";
+  const folders = ["", config, config + "/plugins", first, second, config + "/assets", local_assets, unselected_assets, config + "/themes"];
+  const disk = new Map([
+    [first + "/data.json", JSON.stringify({ profile: { assetPaths: [local_assets, "../escape", "/tmp/assets", config + "/themes"] }, title: "assets" })],
+    [second + "/preferences.json", JSON.stringify({ libraryFolder: "assets/pack-a/private" })],
+    [second + "/manifest.json", JSON.stringify({ assetFolder: "assets" })],
+    [local_assets + "/first.svg", ""],
+    [unselected_assets + "/private.svg", ""],
+  ]);
+  const parent = (entry) => path.posix.dirname(entry) === "." ? "" : path.posix.dirname(entry);
+  const adapter = {
+    exists: async (name) => folders.includes(name) || disk.has(name),
+    stat: async (name) => folders.includes(name) ? { type: "folder" } : disk.has(name) ? { type: "file", size: disk.get(name).length } : null,
+    read: async (name) => disk.get(name),
+    list: async (name) => ({
+      folders: folders.filter((entry) => entry && parent(entry) === name),
+      files: [...disk.keys()].filter((entry) => parent(entry) === name),
+    }),
+  };
+  const plugin = { manifest: { id: "syncio" }, app: { vault: { configDir: config, adapter } } };
+  const policy = { plugins: ["plugin-a", "syncio"], plugins_enabled: true, configs: false, themes: [], themes_enabled: false };
+  const files = new VaultFiles(plugin, () => policy, { to_remote: (name) => name });
+  const remote = [{ path: first + "/settings.json", text: JSON.stringify({ assetDirectory: remote_assets }) }];
+  assert.equal(await files.plugin_folders.refresh(remote, [remote_assets + "/received.svg"]), true);
+  assert.equal(await files.plugin_folders.refresh(remote, [remote_assets + "/received.svg"]), false);
+  const activation = config + "/plugins/syncio/enabled/plugin-a.json";
+  assert.deepEqual(Array.from(files.plugin_states()), [activation]);
+  assert.equal(files.allowed(activation), true);
+  assert.equal(files.allowed(first + "/data.json"), true);
+  assert.equal(files.allowed(local_assets + "/first.svg"), true);
+  assert.equal(files.allowed(remote_assets + "/received.svg"), true);
+  assert.equal(files.allowed(unselected_assets + "/private.svg"), false);
+  assert.equal(files.allowed(config + "/assets/unrelated.svg"), false);
+  assert.equal(files.allowed(config + "/themes/example/theme.css"), false);
+  const scanned = Array.from(await files.scan());
+  assert(scanned.includes(local_assets + "/first.svg"));
+  assert(!scanned.includes(unselected_assets + "/private.svg"));
+  assert.equal(files.allowed(config + "/community-plugins.json"), false);
+  assert.equal(files.allowed(config + "/plugins/syncio/data.json"), false);
+  assert.equal(files.allowed(config + "/hotkeys.json"), false);
+  policy.configs = true;
+  policy.plugins_enabled = false;
+  assert.equal(files.allowed(activation), false);
+  assert.equal(files.allowed(first + "/data.json"), false);
+  assert.equal(files.allowed(local_assets + "/first.svg"), false);
+  assert.equal(files.allowed(remote_assets + "/received.svg"), false);
+  assert.equal(files.allowed(config + "/community-plugins.json"), false);
+  assert.equal(files.allowed(config + "/hotkeys.json"), true);
+});
+
+
+test("sync discovers a remote plugin folder before its settings or assets have been downloaded", async () => {
+  const { SyncEngine } = load_with_obsidian("sync_engine", { Modal: class {} });
+  const { connection } = connection_fixture(async () => { throw new Error("Unexpected request"); });
+  const vault = { configDir: ".obsidian", adapter: { exists: async () => false, stat: async () => null } };
+  const engine = new SyncEngine({ manifest: { id: "syncio" }, app: { vault } }, connection);
+  engine.policy = { plugins: ["plugin-a"], plugins_enabled: true, configs: false };
+  const settings = ".obsidian/plugins/plugin-a/options.json";
+  const folder = ".obsidian/media/custom-pack";
+  engine.remote_states[settings] = { revision: "settings", data: "pending", header: {} };
+  engine.remote_states[folder] = { revision: "folder", data: "pending", header: { folder: true } };
+  engine.incoming.set(settings, "settings");
+  engine.codec.decode = async (revision) => {
+    assert.equal(revision, "settings");
+    return { revision, data: btoa(JSON.stringify({ customFolder: folder })), header: {} };
+  };
+  await engine.refresh_plugin_folders();
+  assert.equal(engine.files.allowed(folder + "/image.svg"), true);
+  assert.equal(engine.files.allowed(".obsidian/media/other/image.svg"), false);
+});
+
+
+test("synced enablement waits for compatible plugin files and preserves unrelated local entries", async () => {
+  const { VaultFiles } = modules.vault_files;
+  const config = ".obsidian";
+  const id = "obsidian-icon-folder";
+  const list = config + "/community-plugins.json";
+  const manifest = config + "/plugins/" + id + "/manifest.json";
+  const script = config + "/plugins/" + id + "/main.js";
+  const disk = new Map([[list, JSON.stringify(["syncio", "local-plugin"])]]);
+  const adapter = {
+    stat: async (path) => disk.has(path) ? { type: "file", mtime: 1 } : null,
+    exists: async (path) => disk.has(path),
+    read: async (path) => disk.get(path),
+    process: async (path, update) => { disk.set(path, update(disk.get(path))); },
+  };
+  const plugin = { manifest: { id: "syncio" }, app: { vault: { configDir: config, adapter } } };
+  const policy = { plugins: [id], plugins_enabled: true, configs: false };
+  const files = new VaultFiles(plugin, () => policy, {});
+  const [path] = files.plugin_states();
+  const on = { data: btoa("true") };
+  const off = { data: btoa("false") };
+  assert.equal(await files.apply_local(path, null, on), false);
+  disk.set(manifest, JSON.stringify({ id, isDesktopOnly: true }));
+  disk.set(script, "");
+  assert.equal(await files.read_local(path), null);
+  disk.set(manifest, JSON.stringify({ id, isDesktopOnly: false }));
+  assert.equal((await files.read_local(path)).data, off.data);
+  assert.equal(await files.apply_local(path, off.data, on), true);
+  assert.deepEqual(JSON.parse(disk.get(list)), ["syncio", "local-plugin", id]);
+  assert.equal(await files.apply_local(path, on.data, off), true);
+  assert.deepEqual(JSON.parse(disk.get(list)), ["syncio", "local-plugin"]);
+  assert.equal(disk.has(path), false);
+});
+
+
+test("first sync follows remote plugin activation instead of uploading the local disabled default", async () => {
+  const { SyncEngine } = load_with_obsidian("sync_engine", { Modal: class {} });
+  const { connection } = connection_fixture(async () => { throw new Error("Unexpected request"); });
+  const engine = new SyncEngine({ app: { vault: { adapter: {} } } }, connection);
+  const path = ".obsidian/plugins/syncio/enabled/obsidian-icon-folder.json";
+  const local = { data: btoa("false"), mtime: 5 };
+  const remote = { revision: "remote", protocol: 2, data: btoa("true"), header: { mtime: 1 } };
+  engine.files = {
+    allowed: () => true, is_plugin_state: () => true,
+    read_local: async () => local,
+    apply_local: async (target, before, state) => {
+      assert.equal(target, path);
+      assert.equal(before, local.data);
+      assert.equal(state.data, remote.data);
+      local.data = state.data;
+      return true;
+    },
+  };
+  await engine.sync_path(path, remote);
+  assert.equal(engine.baselines[path].revision, "remote");
+  assert.equal(local.data, remote.data);
 });
 
 
